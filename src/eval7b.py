@@ -13,7 +13,7 @@ CONF = ["mean_lp", "min_lp", "first_lp", "first_ent", "n_tok"]
 FEATS = ["bm25_top1", "bm25_gap", "bm25_mean", "bm25_top1_per_tok", "agree_mean", "agree_min",
          "b_mean_lp", "b_min_lp", "b_first_lp", "b_mean_ent", "b_max_ent", "b_n_tok",
          "lex_all", "lex_top1", "sem_top1", "sem_max", "sem_mean"]
-T_NO, RETRY, COVS = 0.9, (0.1, 0.2, 0.3), (1.0, 0.5, 0.3, 0.2, 0.1)
+T_NO, RETRY, COVS = 0.9, (0.1, 0.2, 0.3, 0.4, 0.5), (1.0, 0.5, 0.3, 0.2, 0.1)
 
 rows = load_rows(os.path.join(DATA, "run7b.csv"))
 assert rows, "data/run7b.csv is missing or empty"

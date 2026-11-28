@@ -1,6 +1,7 @@
 """Live routing: query -> LLM answer + its confidence -> router -> route.
 
-The LLM needs a GPU (Qwen2.5-3B), so run this on Kaggle/Colab, not on a laptop CPU.
+The LLM (Qwen2.5-7B-Instruct, the model of the final experiments) needs a GPU: run on Kaggle/Colab (T4 x2 is fine).
+Set the environment variable RETRIX_LLM to use another model.
 Usage:   python src/route.py "Who wrote Hamlet?"      (or no argument for an interactive loop)
 
 The confidence features here MUST be computed exactly like in gen_conf.py
@@ -16,6 +17,7 @@ from common import conf_features
 from train_classifier import CONF_COLS, forward
 
 MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "router.npz")
+LLM_NAME = os.environ.get("RETRIX_LLM", "Qwen/Qwen2.5-7B-Instruct")
 
 
 class Router:
@@ -35,16 +37,17 @@ class Router:
 
 
 class QwenLLM:
-    """The same model and settings used for labelling: Qwen2.5-3B-Instruct, greedy decoding."""
+    """Qwen2.5-7B-Instruct (the model of the final experiments), greedy decoding, spread over the available GPUs."""
 
     def __init__(self):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
-        from llm import DEVICE, DTYPE, GEN, MODEL
+        from llm import DTYPE, GEN
 
-        self.torch, self.device, self.gen_kwargs = torch, DEVICE, GEN
-        self.tok = AutoTokenizer.from_pretrained(MODEL)
-        self.model = AutoModelForCausalLM.from_pretrained(MODEL).to(device=DEVICE, dtype=DTYPE).eval()
+        self.torch, self.gen_kwargs = torch, GEN
+        self.tok = AutoTokenizer.from_pretrained(LLM_NAME)
+        self.model = AutoModelForCausalLM.from_pretrained(LLM_NAME, torch_dtype=DTYPE, device_map="auto").eval()
+        self.device = self.model.device
         eos = self.model.generation_config.eos_token_id
         self.eos_ids = set(eos if isinstance(eos, (list, tuple)) else [eos]) | {self.tok.eos_token_id}
         self.eos_ids.discard(None)
@@ -90,11 +93,12 @@ class Retrix:
     def __init__(self, llm=None, router=None):
         self.llm = llm or QwenLLM()
         self.router = router or Router()
-        try:                                     # new cascade router; falls back to the old router on any error
+        try:                                     # cascade router (fallback flow); falls back to the old router on any error
             import embed as E
             from transformers import AutoModel, AutoTokenizer
             from cascade import CascadeRouter
-            self.cascade = CascadeRouter()
+            p7 = os.path.join(os.path.dirname(MODEL_PATH), "cascade7b.npz")      # gates trained on the 7B data, if present
+            self.cascade = CascadeRouter(p7) if os.path.exists(p7) else CascadeRouter()
             self._E = E
             self._etok = AutoTokenizer.from_pretrained(E.MODEL)
             self._emodel = AutoModel.from_pretrained(E.MODEL).to(E.DEVICE).eval()
