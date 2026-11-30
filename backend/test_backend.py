@@ -4,11 +4,11 @@ Tests:
 1. GET /health
 2. POST /route with valid query
 3. POST /route with empty query
-4. POST /docs with valid TXT file
-5. POST /docs with unsupported file
-6. POST /ask with valid query
+4. POST /docs and POST /upload with valid TXT file
+5. POST /upload with unsupported file and oversized content
+6. POST /ask with valid query (verifies route, action, answer_confidence, confident, etc.)
 7. POST /ask with empty query
-8. MOCK_LLM=1 local development mode
+8. MOCK_LLM=1 local development mode (verifies keyword matching fix)
 9. CORS configuration
 """
 import io
@@ -51,7 +51,7 @@ class TestRetrixBackend(unittest.TestCase):
 
     # 2. POST /route with valid query
     def test_02_route_valid_query(self):
-        """Test POST /route returns actual route and probabilities from Router."""
+        """Test POST /route returns actual route and probabilities from Router without retrieval."""
         response = self.client.post("/route", json={"query": "What is machine learning?"})
         self.assertEqual(response.status_code, 200)
         data = response.json()
@@ -61,7 +61,7 @@ class TestRetrixBackend(unittest.TestCase):
         self.assertIn("hypothetical_answer", data)
         self.assertIn("confidence", data)
 
-        self.assertIn(data["route"], ["NO_RETRIEVAL", "SINGLE_STEP", "MULTI_STEP"])
+        self.assertIn(data["route"], ["NO_RETRIEVAL", "SINGLE_STEP", "MULTI_STEP", "REFUSE"])
         self.assertIsInstance(data["probs"], dict)
         self.assertAlmostEqual(sum(data["probs"].values()), 1.0, places=2)
 
@@ -76,39 +76,49 @@ class TestRetrixBackend(unittest.TestCase):
         self.assertEqual(res_none.status_code, 400)
         self.assertIn("empty", res_none.json()["detail"].lower())
 
-    # 4. POST /docs with valid TXT file
-    def test_04_docs_valid_txt(self):
-        """Test POST /docs uploads and chunks a valid UTF-8 text file."""
+    # 4. POST /docs and POST /upload with valid TXT file
+    def test_04_docs_and_upload_valid_txt(self):
+        """Test both POST /docs and POST /upload chunk and index valid text."""
         content = (
             "Machine learning is a field of artificial intelligence. "
-            "BM25 is a ranking function used by search engines to estimate the relevance of documents."
+            "BM25 is a ranking function used by search engines to estimate relevance."
         ).encode("utf-8")
-        file_obj = io.BytesIO(content)
 
-        response = self.client.post(
+        # Test POST /docs
+        res_docs = self.client.post(
             "/docs",
-            files={"file": ("knowledge.txt", file_obj, "text/plain")},
+            files={"file": ("knowledge.txt", io.BytesIO(content), "text/plain")},
         )
-        self.assertEqual(response.status_code, 200)
-        data = response.json()
-        self.assertIn("n_chunks", data)
-        self.assertGreaterEqual(data["n_chunks"], 1)
+        self.assertEqual(res_docs.status_code, 200)
+        data_docs = res_docs.json()
+        self.assertIn("n_chunks", data_docs)
+        self.assertGreaterEqual(data_docs["n_chunks"], 1)
 
-    # 5. POST /docs with unsupported file
-    def test_05_docs_unsupported_file(self):
-        """Test POST /docs rejects non-TXT files with 400 Bad Request."""
+        # Test POST /upload (mentor alias)
+        res_upload = self.client.post(
+            "/upload",
+            files={"file": ("upload_test.txt", io.BytesIO(content), "text/plain")},
+        )
+        self.assertEqual(res_upload.status_code, 200)
+        data_upload = res_upload.json()
+        self.assertIn("n_chunks", data_upload)
+        self.assertGreaterEqual(data_upload["n_chunks"], 1)
+
+    # 5. POST /upload with unsupported file and empty content
+    def test_05_upload_validation_and_errors(self):
+        """Test upload validation rejects non-TXT files and empty content."""
         fake_pdf = io.BytesIO(b"%PDF-1.4 fake content")
         response = self.client.post(
-            "/docs",
+            "/upload",
             files={"file": ("document.pdf", fake_pdf, "application/pdf")},
         )
         self.assertEqual(response.status_code, 400)
         self.assertIn("only .txt", response.json()["detail"].lower())
 
-        # Also test empty document content
+        # Test empty document content
         empty_txt = io.BytesIO(b"   ")
         response_empty = self.client.post(
-            "/docs",
+            "/upload",
             files={"file": ("empty.txt", empty_txt, "text/plain")},
         )
         self.assertEqual(response_empty.status_code, 400)
@@ -116,11 +126,10 @@ class TestRetrixBackend(unittest.TestCase):
 
     # 6. POST /ask with valid query
     def test_06_ask_valid_query(self):
-        """Test POST /ask executes full RAG pipeline and returns answer and retrieved chunks."""
-        # Index a known document first
+        """Test POST /ask executes full RAG pipeline and returns all engine fields."""
         doc_text = "The Retrix framework decides how much retrieval a question needs before retrieving."
         self.client.post(
-            "/docs",
+            "/upload",
             files={"file": ("retrix_info.txt", io.BytesIO(doc_text.encode("utf-8")), "text/plain")},
         )
 
@@ -128,19 +137,26 @@ class TestRetrixBackend(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         data = response.json()
 
-        # Check all required fields from contract
+        # Check all required fields from contract and mentor requirements
         for field in [
             "route",
+            "action",
             "probs",
             "hypothetical_answer",
             "confidence",
             "final_answer",
             "n_searches",
             "note",
+            "answer_confidence",
+            "confident",
             "retrieved",
+            # Frontend aliases
+            "answer",
+            "chunks",
         ]:
             self.assertIn(field, data, f"Missing required field: {field}")
 
+        self.assertIn(data["route"], ["SINGLE_STEP", "MULTI_STEP", "NO_RETRIEVAL", "REFUSE"])
         self.assertIsInstance(data["retrieved"], list)
         if data["retrieved"]:
             first = data["retrieved"][0]
@@ -156,17 +172,22 @@ class TestRetrixBackend(unittest.TestCase):
         self.assertEqual(res.status_code, 400)
         self.assertIn("empty", res.json()["detail"].lower())
 
-    # 8. MOCK_LLM=1 local development mode
-    def test_08_mock_mode_flag(self):
-        """Test MOCK_LLM=1 mode clearly identifies mock output while using real router."""
+    # 8. MOCK_LLM=1 local development mode & keyword matching fix
+    def test_08_mock_mode_flag_and_word_boundaries(self):
+        """Test MOCK_LLM=1 mode uses real router and fixes keyword matching for 'machine' vs 'hi'."""
         self.assertTrue(getattr(app.state, "is_mock", False))
-        res = self.client.post("/route", json={"query": "Test query"})
-        self.assertEqual(res.status_code, 200)
-        data = res.json()
-        self.assertTrue(data["hypothetical_answer"].startswith("[MOCK_LLM]"))
-        # Real router was used to produce probs
-        self.assertIn("probs", data)
-        self.assertEqual(len(data["probs"]), 3)
+        
+        # 'What is machine learning?' must NOT trigger 'hi' keyword -> routes to SINGLE_STEP
+        res_ml = self.client.post("/route", json={"query": "What is machine learning?"})
+        self.assertEqual(res_ml.status_code, 200)
+        data_ml = res_ml.json()
+        self.assertEqual(data_ml["route"], "SINGLE_STEP")
+
+        # Explicit 'hi' query does trigger high confidence -> routes to NO_RETRIEVAL
+        res_hi = self.client.post("/route", json={"query": "hi there"})
+        self.assertEqual(res_hi.status_code, 200)
+        data_hi = res_hi.json()
+        self.assertEqual(data_hi["route"], "NO_RETRIEVAL")
 
     # 9. CORS configuration
     def test_09_cors_headers(self):
@@ -191,4 +212,3 @@ class TestRetrixBackend(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-

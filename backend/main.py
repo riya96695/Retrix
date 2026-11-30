@@ -3,10 +3,12 @@
 Exposes:
 - GET  /health : Server health check.
 - POST /route  : Confidence-based routing of queries without document retrieval.
-- POST /docs   : Upload and chunk TXT documents into the BM25 store.
-- POST /ask    : Routed RAG answer generation (NO_RETRIEVAL, SINGLE_STEP, MULTI_STEP).
+- POST /upload : Upload and chunk TXT documents into the RAG document store.
+- POST /docs   : Alias for /upload (backward compatibility with frontend).
+- POST /ask    : Routed RAG answer generation (NO_RETRIEVAL, SINGLE_STEP, MULTI_STEP, REFUSE).
 """
 import os
+import re
 import sys
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
@@ -16,7 +18,7 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-# Ensure src/ is accessible for imports
+# Ensure src/ is accessible for imports using safe absolute paths
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC_DIR = os.path.join(ROOT_DIR, "src")
 if SRC_DIR not in sys.path:
@@ -25,12 +27,15 @@ if SRC_DIR not in sys.path:
 # Load environment variables
 load_dotenv()
 
+# Maximum allowed file upload size: 10 MB
+MAX_FILE_SIZE = 10 * 1024 * 1024
+
 
 # ==============================================================================
 # Mock LLM Adapter (Local CPU / Laptop Development)
 # ==============================================================================
 class MockLLM:
-    """Mock LLM adapter for local development when GPU / Qwen2.5-3B is unavailable.
+    """Mock LLM adapter for local development when GPU / Qwen is unavailable.
     
     Provides:
     - Realistic token log-probability confidence features matching gen_conf.py distribution.
@@ -39,10 +44,13 @@ class MockLLM:
     """
 
     def answer_with_confidence(self, query: str):
-        """Generates a mock answer and realistic confidence features for the real Router."""
+        """Generates a mock answer and realistic confidence features for the Router."""
         q = query.strip().lower()
+        words = set(re.findall(r"\b\w+\b", q))
+
         # High confidence (low entropy, high log-probs) -> Router predicts NO_RETRIEVAL
-        if any(k in q for k in ["who wrote", "capital of", "simple", "hello", "hi"]):
+        # Note: 'hi' uses whole-word check so it does not match inside 'machine'
+        if any(phrase in q for phrase in ["who wrote", "capital of", "simple", "hello"]) or "hi" in words:
             feats = {
                 "mean_lp": -0.05,
                 "min_lp": -0.15,
@@ -51,7 +59,7 @@ class MockLLM:
                 "n_tok": 4,
             }
         # Moderate confidence (medium log-probs & entropy) -> Router predicts MULTI_STEP
-        elif any(k in q for k in ["compare", "difference", "explain steps", "multi", "how does"]):
+        elif any(phrase in q for phrase in ["compare", "difference", "explain steps", "multi", "how does"]):
             feats = {
                 "mean_lp": -0.40,
                 "min_lp": -1.20,
@@ -71,14 +79,65 @@ class MockLLM:
         return f"[MOCK_LLM] Direct answer for: {query}", feats
 
     def generate(self, prompt: str) -> str:
-        """Greedy answer mock for retrieval paths in RagSystem."""
+        """Greedy answer mock for retrieval paths in RagSystem.
+        
+        Extracts the most relevant grounded sentence from the retrieved context
+        so that mock mode returns a realistic, document-grounded answer.
+        """
+        extracted = None
+        if "Context:\n" in prompt:
+            parts = prompt.split("Context:\n", 1)
+            ctx = parts[1]
+            q_text = ""
+            if "\n\nQuestion:" in ctx:
+                ctx, q_text = ctx.split("\n\nQuestion:", 1)
+                q_text = q_text.strip().split("\n")[0].strip()
+
+            # Clean document title markers like [filename.txt]
+            clean_text = re.sub(r"\[[^\]]+\]\s*", "", ctx)
+            sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", clean_text) if s.strip()]
+
+            if sentences:
+                stop = {
+                    "what", "when", "where", "which", "who", "whom", "whose", "why", "how",
+                    "is", "was", "are", "were", "be", "been", "being", "have", "has", "had",
+                    "do", "does", "did", "the", "a", "an", "and", "or", "in", "on", "at",
+                    "to", "for", "with", "by", "about", "that", "this", "it", "its"
+                }
+                q_words = [w for w in re.findall(r"\b[a-zA-Z0-9]+\b", q_text.lower()) if w not in stop]
+
+                best_sent = ""
+                best_score = -1.0
+                q_lower = q_text.lower()
+                for sent in sentences:
+                    s_words = set(re.findall(r"\b[a-zA-Z0-9]+\b", sent.lower()))
+                    score = float(sum(1 for w in q_words if w in s_words))
+                    # Bonus for numbers/dates if question asks when/year/date
+                    if any(k in q_lower for k in ["when", "year", "date", "age", "time"]):
+                        if re.search(r"\b\d{4}\b|\b\d+\b", sent):
+                            score += 1.5
+                    # Bonus for person names if question asks who/author/designer
+                    if any(k in q_lower for k in ["who", "author", "designer", "creator", "person"]):
+                        if re.search(r"\b[A-Z][a-z]+ [A-Z][a-z]+\b", sent):
+                            score += 1.5
+
+                    if score > best_score:
+                        best_score = score
+                        best_sent = sent
+
+                if best_sent and best_score > 0:
+                    extracted = best_sent
+                elif sentences:
+                    extracted = sentences[0]
+
+        ans = extracted or "Answer synthesized from retrieved context."
         if "reply exactly 'ANSWER:" in prompt:
-            return "ANSWER: [MOCK_LLM] Answer synthesized from multi-step search context."
-        return "[MOCK_LLM] Answer synthesized from retrieved context."
+            return f"ANSWER: [MOCK_LLM] {ans}"
+        return f"[MOCK_LLM] {ans}"
 
 
 # ==============================================================================
-# Lifespan: Load Router and RAG Components Once at Startup
+# Lifespan: Initialize RagSystem and Retrix Once at Startup
 # ==============================================================================
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -90,32 +149,30 @@ async def lifespan(app: FastAPI):
         from rag import DocStore, RagSystem
         from route import Retrix, Router
 
-        if not os.path.exists(model_path):
-            raise FileNotFoundError(f"Router model weights not found at: {model_path}")
-
-        # Always load the REAL Router using numpy and the trained MLP weights
-        router = Router(path=model_path)
-
         if mock_llm_flag:
+            if not os.path.exists(model_path):
+                raise FileNotFoundError(f"Router model weights not found at: {model_path}")
+            # Real router weights with numpy on CPU
+            router = Router(path=model_path)
             llm = MockLLM()
+            retrix = Retrix(llm=llm, router=router)
+            # Pure BM25 store on CPU without requiring dense bge-small or GPU
+            doc_store = DocStore(hybrid=False)
+            rag_system = RagSystem(retrix=retrix, store=doc_store)
             print(f"[Retrix Backend] Initialized in MOCK_LLM mode. Router loaded from {model_path}.")
         else:
             try:
-                from route import QwenLLM
-                llm = QwenLLM()
-                print("[Retrix Backend] Initialized with real Qwen2.5-3B LLM.")
+                retrix = Retrix()
+                rag_system = RagSystem(retrix)
+                print("[Retrix Backend] Initialized with real Retrix and RagSystem.")
             except Exception as e:
                 raise RuntimeError(
-                    f"Failed to initialize real Qwen LLM: {e}. "
+                    f"Failed to initialize real Qwen / Retrix engine: {e}. "
                     "Ensure PyTorch and Transformers are installed with GPU access, "
                     "or set MOCK_LLM=1 for local development."
                 )
 
-        retrix = Retrix(llm=llm, router=router)
-        doc_store = DocStore()
-        rag_system = RagSystem(retrix=retrix, store=doc_store)
-
-        app.state.retrix = retrix
+        app.state.retrix = rag_system.retrix
         app.state.rag = rag_system
         app.state.is_mock = mock_llm_flag
         app.state.init_error = None
@@ -138,7 +195,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Retrix Backend API",
     description="Adaptive RAG with Confidence-Calibrated Routing backend service.",
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -164,7 +221,7 @@ app.add_middleware(
 
 
 # ==============================================================================
-# Request and Response Schemas
+# Request Schemas
 # ==============================================================================
 class QueryRequest(BaseModel):
     query: Optional[str] = Field(None, description="User question or query.")
@@ -192,7 +249,8 @@ def route_query(req: QueryRequest):
     if not q:
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
 
-    retrix = getattr(app.state, "retrix", None)
+    rag = getattr(app.state, "rag", None)
+    retrix = getattr(rag, "retrix", None) if rag else getattr(app.state, "retrix", None)
     if not retrix:
         raise HTTPException(
             status_code=503,
@@ -200,16 +258,20 @@ def route_query(req: QueryRequest):
         )
 
     try:
-        # Calls the existing Retrix router
+        # Calls the existing Retrix router without retrieval
         result = retrix.route(q)
         return result
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Routing execution failed: {str(e)}")
 
 
+@app.post("/upload")
 @app.post("/docs")
 async def upload_document(file: UploadFile = File(...)):
-    """Upload and store a TXT document in the RAG BM25 document store."""
+    """Upload and store a TXT document in the RAG document store.
+    
+    Supports both POST /upload (mentor requirement) and POST /docs (frontend compatibility).
+    """
     filename = file.filename or ""
     if not filename.lower().endswith(".txt"):
         raise HTTPException(
@@ -218,7 +280,7 @@ async def upload_document(file: UploadFile = File(...)):
         )
 
     rag = getattr(app.state, "rag", None)
-    if not rag:
+    if not rag or not getattr(rag, "store", None):
         raise HTTPException(
             status_code=503,
             detail=f"RAG system not initialized: {getattr(app.state, 'init_error', 'unknown error')}",
@@ -228,6 +290,12 @@ async def upload_document(file: UploadFile = File(...)):
         content_bytes = await file.read()
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Failed to read uploaded file: {str(e)}")
+
+    if len(content_bytes) > MAX_FILE_SIZE:
+        raise HTTPException(
+            status_code=400,
+            detail=f"File exceeds maximum allowed size of {MAX_FILE_SIZE // (1024 * 1024)} MB.",
+        )
 
     if not content_bytes or not content_bytes.strip():
         raise HTTPException(status_code=400, detail="Document content cannot be empty.")
@@ -245,7 +313,7 @@ async def upload_document(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="Document content cannot be empty.")
 
     try:
-        # Call the existing RAG document store
+        # Call the existing RAG document store add_text method
         n_chunks = rag.store.add_text(filename, text)
         return {
             "n_chunks": n_chunks,
@@ -260,7 +328,12 @@ async def upload_document(file: UploadFile = File(...)):
 
 @app.post("/ask")
 def ask_question(req: QueryRequest):
-    """Execute routed RAG pipeline for the query and return the answer with retrieved evidence."""
+    """Execute routed RAG pipeline for the query and return the answer with evidence.
+    
+    Calls rag_system.ask(query) and passes through every engine field including:
+    route, action, probs, final_answer, n_searches, answer_confidence, confident,
+    retrieved, note, and query_gate (preserving null values).
+    """
     q = (req.query or req.question or "").strip()
     if not q:
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
@@ -276,18 +349,15 @@ def ask_question(req: QueryRequest):
         # Call the existing RagSystem.ask method
         result = rag.ask(q)
 
-        # Preserve actual return structure from src/rag.py
-        # and provide compatible fields for the React frontend
+        # Preserve every field returned by the engine using **result,
+        # explicitly ensuring action, answer_confidence, and confident are present (including nulls),
+        # while keeping frontend compatibility aliases (answer, chunks).
         response_data = {
-            "route": result.get("route"),
-            "probs": result.get("probs"),
-            "hypothetical_answer": result.get("hypothetical_answer"),
-            "confidence": result.get("confidence"),
-            "final_answer": result.get("final_answer"),
-            "n_searches": result.get("n_searches"),
-            "note": result.get("note"),
-            "retrieved": result.get("retrieved", []),
-            # Frontend compatibility fields
+            **result,
+            "action": result.get("action", None),
+            "answer_confidence": result.get("answer_confidence", None),
+            "confident": result.get("confident", None),
+            # Frontend compatibility aliases
             "answer": result.get("final_answer", ""),
             "chunks": [
                 {
@@ -309,4 +379,3 @@ if __name__ == "__main__":
     host = os.getenv("HOST", "0.0.0.0")
     port = int(os.getenv("PORT", "8000"))
     uvicorn.run(app, host=host, port=port)
-

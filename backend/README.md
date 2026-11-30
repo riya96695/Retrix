@@ -188,10 +188,12 @@ Classifies a query using the Retrix router without performing document retrieval
 
 ---
 
-### 3. `POST /docs`
+### 3. `POST /upload` (and `POST /docs`)
 Uploads and indexes a plain-text document (`.txt`) into the BM25 retrieval store.
+- Both `POST /upload` and `POST /docs` point to the same handler for compatibility.
+- Maximum file size: 10 MB.
 
-- **Request**: `POST http://localhost:8000/docs`
+- **Request**: `POST http://localhost:8000/upload` (or `http://localhost:8000/docs`)
 - **Headers**: `Content-Type: multipart/form-data`
 - **Body**: Form data with field `file` containing a `.txt` file.
 - **Response** (`200 OK`):
@@ -207,7 +209,7 @@ Uploads and indexes a plain-text document (`.txt`) into the BM25 retrieval store
 ---
 
 ### 4. `POST /ask`
-Executes routed RAG. The router decides whether retrieval is needed (`NO_RETRIEVAL`, `SINGLE_STEP`, or `MULTI_STEP`), searches uploaded documents if needed, and returns the final answer with evidence.
+Executes routed RAG. The router decides whether retrieval is needed (`NO_RETRIEVAL`, `SINGLE_STEP`, `MULTI_STEP`, or `REFUSE`), searches uploaded documents if needed, and returns the final answer with evidence.
 
 - **Request**: `POST http://localhost:8000/ask`
 - **Headers**: `Content-Type: application/json`
@@ -221,6 +223,7 @@ Executes routed RAG. The router decides whether retrieval is needed (`NO_RETRIEV
   ```json
   {
     "route": "SINGLE_STEP",
+    "action": null,
     "probs": {
       "NO_RETRIEVAL": 0.0,
       "SINGLE_STEP": 0.8242,
@@ -237,6 +240,8 @@ Executes routed RAG. The router decides whether retrieval is needed (`NO_RETRIEV
     "final_answer": "[MOCK_LLM] Answer synthesized from retrieved context.",
     "n_searches": 1,
     "note": "",
+    "answer_confidence": null,
+    "confident": null,
     "retrieved": [
       {
         "chunk_id": "sample.txt#0",
