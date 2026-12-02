@@ -1,5 +1,19 @@
-node_modules/
-dist/
-.env
-.venv/
+# Python
 __pycache__/
+*.pyc
+venv/
+.venv/
+
+# Env / secrets
+.env
+.env.*
+!.env.example
+
+# Node
+node_modules/
+.vite/
+dist/
+
+# Misc
+.DS_Store
+*.log
