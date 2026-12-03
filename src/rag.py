@@ -1,4 +1,16 @@
-"""RAG on top of the RL router.
+"""RAG with Part 1 (query classification) driving retrieval  [ROUTING_MODE = "gate", the default].
+Flow of ask() in gate mode:
+  1. Qwen answers the query without search; 5 confidence signals (token log-probs / entropy) -> Gate 1
+  2. Gate 1: P(NO) >= GATE1_T (high confidence) -> that answer goes straight to the user, no search
+  3. otherwise Gate 2 (query embedding) labels the query SIMPLE or COMPLEX
+  4. Qwen answers again with retrieval: SIMPLE -> 1 search; COMPLEX -> the question is split into at most 3
+     sub-questions (Step 1 decomposition, strategy D), one search each, one final answer
+     (RETRIX_COMPLEX=iterative uses the iterative strategy C instead, up to GATE_MAX_ROUNDS searches)
+  5. SIMPLE path: Step 2 signals -> answer_confidence; if the answer is not in the documents -> "I don't know."
+  No documents uploaded: nothing to retrieve, Qwen's own answer is returned (normal chatbot).
+ROUTING_MODE = "rl" (env RETRIX_ROUTING=rl) is the old flow below: RL router on top of the Step 2 signals.
+
+RAG on top of the RL router.
 Documents -> chunks -> hybrid index (BM25 from scratch + bge-small, RRF). Per query:
   A: the LLM answers without search (draft answer + 5 confidence features)
   B: one hybrid search over the chunks (top 5), the LLM answers from them (17 Step 2 signals)
@@ -19,10 +31,20 @@ import json
 import os
 import re
 
+import numpy as np
+
 from bm25 import BM25
 from route import Retrix
 
 TOP_K_B, TOP_K_C, MAX_ROUNDS = 5, 3, 3   # same values as gen_answers_B.py / gen_answers_C.py
+GATE1_T = 0.9         # gate mode: P(NO) >= this -> answer without search (strict: Gate 1 over-predicts NO)
+GATE_MAX_ROUNDS = 3   # gate mode, COMPLEX_STRATEGY "iterative": max searches (the value evaluated for strategy C)
+COMPLEX_STRATEGY = os.environ.get("RETRIX_COMPLEX", "decomp")   # "decomp" (strategy D) or "iterative" (strategy C)
+MAX_SUB, TOP_K_D = 3, 3   # strategy D: max sub-questions, chunks per sub-question (as in gen_decomp.py)
+DECOMP_PROMPT = ("Break the question into the smallest independent sub-questions needed to answer it (at most 3). "
+                 "If it is already one simple question, return it unchanged. "
+                 "Reply with one sub-question per line, no numbering, no explanation.\n\nQuestion: {q}")
+ROUTING_MODE = os.environ.get("RETRIX_ROUTING", "gate")   # "gate" or "rl"
 CONF_T = 0.5608   # Part 3 threshold on answer_confidence: conformal risk control, alpha 0.20, calibrated on 1200 queries
 
 
@@ -102,6 +124,23 @@ def _retrieved(hits):
              "score": round(float(s), 3)} for c, s in hits]
 
 
+def parse_subs(reply, query):
+    subs = []
+    for line in (reply or "").splitlines():
+        line = re.sub(r"^\s*(?:[-*\u2022]|\d+[.)])\s*", "", line).strip()
+        if line and line.lower() not in (x.lower() for x in subs):
+            subs.append(line)
+    return subs[:MAX_SUB] or [query]
+
+
+def _gen_long(llm, prompt, n=80):
+    """llm.generate with more new tokens (the decomposition reply is longer than an answer)."""
+    try:
+        return llm.generate(prompt, max_new=n)
+    except TypeError:               # an LLM object whose generate() has no max_new (e.g. the backend mock)
+        return llm.generate(prompt)
+
+
 class RagSystem:
     def __init__(self, retrix, store=None):
         self.retrix, self.store = retrix, store or DocStore()
@@ -118,14 +157,14 @@ class RagSystem:
             self.rl = None
             print(f"RL router disabled, using the cascade router: {e}")
 
-    def _multi_step(self, query):
+    def _multi_step(self, query, max_rounds=MAX_ROUNDS):
         """Strategy C. Returns (final answer, {doc_id: (chunk, score)}, number of search rounds)."""
         llm = self.retrix.llm
         seen, search_q, final, rnd = {}, query, "", 0
-        for rnd in range(1, MAX_ROUNDS + 1):
+        for rnd in range(1, max_rounds + 1):
             for c, s in self.store.search(search_q, TOP_K_C):
                 seen.setdefault(c["doc_id"], (c, s))
-            last = rnd == MAX_ROUNDS
+            last = rnd == max_rounds
             if last:
                 instr = "Answer the question in a few words, no explanation."
             else:
@@ -140,9 +179,23 @@ class RagSystem:
             break
         return final, seen, rnd
 
+    def _decompose_answer(self, query):
+        """Strategy D (Step 1 decomposition). Returns (final answer, {doc_id: (chunk, score)}, sub-questions)."""
+        llm = self.retrix.llm
+        subs = parse_subs(_gen_long(llm, DECOMP_PROMPT.format(q=query)), query)
+        seen = {}
+        for sq in subs:
+            for c, sc in self.store.search(sq, TOP_K_D):
+                seen.setdefault(c["doc_id"], (c, sc))
+        final = llm.generate("Use the context to answer. Answer in a few words, no explanation.\n\n"
+                             f"Context:\n{_context([c for c, _ in seen.values()])}\n\nQuestion: {query}")
+        return final, seen, subs
+
     def ask(self, query):
         out = None
-        if self.rl and self.conf and self.store.chunks:
+        if ROUTING_MODE == "gate":
+            out = self._ask_gate(query)
+        elif self.rl and self.conf and self.store.chunks:
             out = self._ask_rl(query)
         if out is None:
             out = self._ask_cascade(query)
@@ -156,6 +209,59 @@ class RagSystem:
         if out["route"] == "REFUSE":
             out["confident"] = False
         return out
+
+    def _gate_probs(self, feats, query):
+        """(P(NO) from Gate 1, label + P(simple) from Gate 2); (None, None, None) if the cascade router is not loaded."""
+        rt = self.retrix
+        c = getattr(rt, "cascade", None)
+        if c is None:
+            return None, None, None
+        from cascade import _forward
+        x1 = (np.array([[float(feats[n]) for n in c.names]]) - c.g1["mu"]) / c.g1["sd"]
+        p_no = float(_forward(c.g1, x1)[0])
+        q_emb = rt._E.embed(rt._etok, rt._emodel, [query])[0]
+        x2 = (np.asarray(q_emb, dtype=float)[None, :] - c.g2["mu"]) / c.g2["sd"]
+        p_simple = float(_forward(c.g2, x2)[0])
+        return p_no, ("SIMPLE" if p_simple >= 0.5 else "COMPLEX"), p_simple
+
+    def _ask_gate(self, query):
+        llm = self.retrix.llm
+        draft, cf = llm.answer_with_confidence(query)                     # 1. Qwen answer without search + 5 signals
+        p_no, label, p_simple = self._gate_probs(cf, query)
+        probs = None if p_no is None else {"NO_RETRIEVAL": round(p_no, 4),
+                                           "SINGLE_STEP": round((1 - p_no) * p_simple, 4),
+                                           "MULTI_STEP": round((1 - p_no) * (1 - p_simple), 4)}
+        base = {"routing": "gate", "probs": probs, "hypothetical_answer": draft,
+                "confidence": {k: round(v, 5) if isinstance(v, float) else v for k, v in cf.items()}}
+
+        if p_no is not None and p_no >= GATE1_T:                          # 2. Gate 1: confident -> answer directly
+            return {**base, "route": "NO_RETRIEVAL", "action": "ANSWER_LLM", "query_gate": "NO_RETRIEVAL",
+                    "final_answer": draft, "n_searches": 0, "answer_confidence": None, "retrieved": [],
+                    "note": "Gate 1: the LLM is confident, answered without search"}
+        if not self.store.chunks:                                         # nothing to retrieve from
+            return {**base, "route": "NO_RETRIEVAL", "action": "ANSWER_LLM", "query_gate": label,
+                    "final_answer": draft, "n_searches": 0, "answer_confidence": None, "retrieved": [],
+                    "note": "no documents loaded: the LLM answers from its own knowledge"}
+
+        note = "" if label else "Part 1 model not loaded: treated as SIMPLE"
+        if label == "COMPLEX" and COMPLEX_STRATEGY == "decomp":           # 3. Gate 2: COMPLEX -> decompose, one search per part
+            final, seen, subs = self._decompose_answer(query)
+            hits, searches, route, action, answer_conf = list(seen.values()), len(subs), "MULTI_STEP", "DECOMPOSE", None
+            note = "sub-questions: " + " | ".join(subs)
+        elif label == "COMPLEX":                                          # iterative strategy C, up to GATE_MAX_ROUNDS searches
+            final, seen, searches = self._multi_step(query, GATE_MAX_ROUNDS)
+            hits, route, action, answer_conf = list(seen.values()), "MULTI_STEP", "MULTI_SEARCH", None
+        else:                                                             # SIMPLE -> 1 search, then Step 2 signals
+            hits, searches = self.store.search(query, TOP_K_B), 1
+            route, action = "SINGLE_STEP", "SINGLE_SEARCH"
+            if self.conf:
+                final, answer_conf = self.conf.answer_with_score(query, hits, self.store.bm25_scores(query, TOP_K_B))
+            else:
+                final, answer_conf = llm.generate(
+                    "Use the context to answer. Answer in a few words, no explanation.\n\n"
+                    f"Context:\n{_context([c for c, _ in hits])}\n\nQuestion: {query}"), None
+        return {**base, "route": route, "action": action, "query_gate": label or "SIMPLE", "final_answer": final,
+                "n_searches": searches, "note": note, "answer_confidence": answer_conf, "retrieved": _retrieved(hits)}
 
     def _ask_rl(self, query):
         llm = self.retrix.llm
