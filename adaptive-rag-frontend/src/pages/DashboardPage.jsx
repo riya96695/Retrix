@@ -244,6 +244,7 @@ export default function DashboardPage() {
       setMessages((prev) => [...prev, assistantMsg]);
       setQueryLogs((prev) => [telemetry, ...prev]);
       setSelectedResult(telemetry);
+      setActiveTab('results');
     } catch (err) {
       setChatError(err.message || 'Failed to process query.');
     } finally {
@@ -291,7 +292,7 @@ export default function DashboardPage() {
     ]);
     setQueryLogs((previous) => [telemetry, ...previous]);
     setSelectedResult(telemetry);
-    setActiveTab('query');
+    setActiveTab('results');
   };
 
   const handleGoToQueryFromDoc = (doc) => {

@@ -12,10 +12,10 @@ Clean, responsive React + Vite frontend for an Adaptive RAG engine with Supabase
   - **Adaptive Answer Rendering**:
     - When documents are uploaded: displays grounded answers, **confidence badge**, and **sources**.
     - When backend returns `action: "REFUSE"`: displays `"Sorry, I don't know based on your documents."`
-    - When no documents are uploaded: operates as a normal chatbot with no sources shown.
+    - When no documents are uploaded: the configured Retrix chat API answers directly with no document sources.
     - Displays the retrieval **route** (`No search` / `Single` / `Multi-step`) beneath each assistant response.
 - **Dark / Light Mode**, mobile-responsive drawer layout, loading indicators, and error handling.
-- **Mock Demo Mode (`VITE_USE_MOCK=true`)**: Preview the complete UI and test all routes (`No search`, `Single`, `Multi-step`, and `REFUSE`) without running the backend.
+- **Frontend-only Mock Mode (`VITE_USE_MOCK=true`)**: Search actual text from TXT, MD, and selectable-text PDF files in the browser. It does not provide LLM answers; general questions need the Retrix chat API. Scanned PDFs need OCR.
 
 ## How the pages connect
 
@@ -54,9 +54,7 @@ cp .env.example .env
 
 #### Option A: Demo Mode First (`VITE_USE_MOCK=true`)
 
-Keep `VITE_USE_MOCK=true` in `.env`. You can sign up / log in immediately in demo mode (or with Supabase keys if added) and test:
-- **No documents uploaded** → normal chatbot (`No search` route).
-- **Upload a document** → ask about `"architecture"`, `"summary"`, or `"policy"` for grounded answers with sources & confidence (`Single` / `Multi-step`), or ask about `"weather"` / `"unknown"` to trigger `REFUSE`.
+Keep `VITE_USE_MOCK=true` in `.env`. You can sign up / log in immediately and ask about uploaded documents. The browser retrieves relevant passages and refuses when evidence is missing. It is not a general LLM; connect the Retrix chat API for direct answers without a document.
 
 #### Option B: Connect Supabase + Live Backend
 

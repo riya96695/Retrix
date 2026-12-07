@@ -120,7 +120,7 @@ export default function DocumentsTab({
               color: 'var(--text-muted)',
             }}
           >
-            Supported formats: PDF, TXT, MD
+            Supported formats: PDF (selectable text), TXT, MD
           </div>
         </div>
 

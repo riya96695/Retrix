@@ -185,7 +185,9 @@ export default function QueryTab({
                 }}
               >
                 {hasDocuments
-                  ? 'Answers come from your uploaded files with sources, confidence badge, and route label. Missing facts trigger REFUSE.'
+                  ? isMockMode
+                    ? 'Mock mode retrieves relevant text from your uploaded files. It is not an LLM; unsupported questions trigger REFUSE.'
+                    : 'Answers come from your uploaded files with sources, confidence badge, and route label. Missing facts trigger REFUSE.'
                   : isMockMode
                     ? 'Mock mode has no LLM. Turn it off in Settings and start the Retrix backend to ask questions without uploading a document.'
                     : 'Without documents, Retrix sends your question directly to its language model.'}
