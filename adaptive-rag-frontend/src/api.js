@@ -150,14 +150,14 @@ async function hydrateDocPreviews(rows, userId) {
       }
 
       const ext = row.file_type || getFileExtension(row.filename || '');
-      if ((ext === 'txt' || ext === 'md') && row.storage_path) {
+      if (['txt', 'md', 'pdf'].includes(ext) && row.storage_path) {
         try {
           const { data: blob, error } = await supabase.storage
             .from('documents')
             .download(row.storage_path);
           if (!error && blob) {
-            const text = (await blob.text()).trim();
-            writePreviewCache(userId, row.id, text);
+            const text = await readTextSnippet(blob, ext);
+            if (text) writePreviewCache(userId, row.id, text);
             return mapSupabaseDocRow(row, text);
           }
         } catch {
@@ -167,7 +167,7 @@ async function hydrateDocPreviews(rows, userId) {
 
       const fallbackPreview =
         ext === 'pdf'
-          ? 'PDF stored in Supabase Storage. Connect the Retrix backend for full PDF chunk extraction.'
+          ? ''
           : '';
       return mapSupabaseDocRow(row, fallbackPreview);
     })
@@ -176,7 +176,12 @@ async function hydrateDocPreviews(rows, userId) {
 
 function readMockDocs(userId) {
   try {
-    return JSON.parse(localStorage.getItem(mockDocsKey(userId)) || '[]');
+    return JSON.parse(localStorage.getItem(mockDocsKey(userId)) || '[]').map((doc) => {
+      if (doc.file_type === 'pdf' && doc.preview?.startsWith('PDF text cannot be extracted')) {
+        return { ...doc, preview: '', chunks: 0 };
+      }
+      return doc;
+    });
   } catch {
     return [];
   }
@@ -204,6 +209,22 @@ async function readTextSnippet(file, ext) {
       return '';
     }
   }
+  if (ext === 'pdf') {
+    const [pdfjsLib, workerModule] = await Promise.all([
+      import('pdfjs-dist'),
+      import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
+    ]);
+    pdfjsLib.GlobalWorkerOptions.workerSrc = workerModule.default;
+    const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+    const pages = [];
+    for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
+      const page = await pdf.getPage(pageNumber);
+      const content = await page.getTextContent();
+      const text = content.items.map((item) => item.str).join(' ').trim();
+      if (text) pages.push(`[Page ${pageNumber}] ${text}`);
+    }
+    return pages.join('\n\n');
+  }
   return 'PDF text cannot be extracted in mock mode. Turn off Mock mode and upload through the Retrix backend.';
 }
 
@@ -211,93 +232,101 @@ function estimateChunks(sizeBytes, previewText) {
   if (previewText && previewText.length > 0) {
     return Math.max(1, Math.ceil(previewText.length / 260));
   }
-  return Math.max(1, Math.round((sizeBytes || 2048) / 4096));
+  return 0;
+}
+
+const COMMON_WORDS = new Set([
+  'what', 'when', 'where', 'which', 'who', 'why', 'how', 'does', 'do', 'did',
+  'is', 'are', 'was', 'were', 'the', 'a', 'an', 'of', 'in', 'on', 'for', 'to',
+  'and', 'or', 'with', 'from', 'my', 'me', 'about', 'please', 'explain', 'tell',
+  'describe', 'summarize', 'summary', 'compare', 'between', 'document', 'documents',
+  'file', 'uploaded', 'key', 'points', 'this', 'that', 'it',
+]);
+
+function terms(text) {
+  return String(text || '').toLowerCase().match(/[\p{L}\p{N}]+/gu)?.filter(
+    (word) => word.length > 2 && !COMMON_WORDS.has(word)
+  ) || [];
+}
+
+function splitIntoChunks(doc) {
+  const paragraphs = String(doc.preview || '').split(/\n+/).map((p) => p.trim()).filter(Boolean);
+  const chunks = [];
+  let current = '';
+  for (const paragraph of paragraphs) {
+    if (current && current.length + paragraph.length > 700) {
+      chunks.push(current);
+      current = '';
+    }
+    current = current ? `${current}\n${paragraph}` : paragraph;
+  }
+  if (current) chunks.push(current);
+  return chunks.map((text, index) => ({ doc, text, index }));
+}
+
+function extractAnswer(query, chunks) {
+  const queryTerms = [...new Set(terms(query))];
+  const sentences = chunks.flatMap((chunk) => chunk.text.match(/[^.!?\n]+[.!?]?/g) || [])
+    .map((text) => text.trim()).filter((text) => text.length > 20);
+  return sentences.map((text) => {
+    const sentenceTerms = new Set(terms(text));
+    const hits = queryTerms.filter((word) => sentenceTerms.has(word)).length;
+    return { text, hits, coverage: queryTerms.length ? hits / queryTerms.length : 0 };
+  }).filter((item) => item.hits > 0)
+    .sort((a, b) => b.coverage - a.coverage || b.hits - a.hits)
+    .slice(0, 4).map((item) => item.text).join(' ');
 }
 
 function generateMockRagResponse(query, docs, chunksLimit = 3) {
-  const q = query.trim();
-  const qLower = q.toLowerCase();
+  const startedAt = performance.now();
+  const queryTerms = [...new Set(terms(query))];
+  const ranked = (docs || []).flatMap(splitIntoChunks).map((chunk) => {
+    const chunkTerms = new Set(terms(chunk.text));
+    const hits = queryTerms.filter((word) => chunkTerms.has(word)).length;
+    return { ...chunk, hits, coverage: queryTerms.length ? hits / queryTerms.length : 0 };
+  }).sort((a, b) => b.coverage - a.coverage || b.hits - a.hits);
+  const relevant = ranked.filter((item) => item.hits > 0 && item.coverage >= 0.25)
+    .slice(0, Math.max(1, chunksLimit));
+  const multiPart = /\b(compare|difference|versus|vs\.?|both|across)\b/i.test(query) ||
+    (query.match(/\?/g) || []).length > 1;
+  const route = relevant.length ? (multiPart && relevant.length > 1 ? 'Multi-step' : 'Single') : 'No search';
+  const probabilities = route === 'Multi-step'
+    ? { single: 18, multi: 72, fallback: 10 }
+    : route === 'Single'
+      ? { single: 76, multi: 14, fallback: 10 }
+      : { single: 10, multi: 5, fallback: 85 };
+  const responseTimeSec = () => Number(((performance.now() - startedAt) / 1000).toFixed(3));
 
-  // Mock mode has no language model. Be explicit instead of presenting canned text as an answer.
-  if (!docs || docs.length === 0) {
+  if (!docs?.length) return {
+    answer: REFUSAL_NO_DOCS_MESSAGE, action: 'REFUSE', route: 'No search', confidence: null,
+    sources: [], probabilities, responseTimeSec: responseTimeSec(),
+  };
+  if (!relevant.length) {
+    const hasPdf = docs.some((doc) => doc.file_type === 'pdf' && !doc.preview);
     return {
-      answer: REFUSAL_NO_DOCS_MESSAGE,
-      action: 'REFUSE',
-      route: 'No search',
-      confidence: null,
-      sources: [],
-      probabilities: null,
-      responseTimeSec: null,
+      answer: hasPdf
+        ? 'No searchable PDF text is available. Scanned PDFs need OCR; selectable-text PDFs can be queried after uploading again in Mock mode.'
+        : REFUSAL_DOCS_MESSAGE,
+      action: 'REFUSE', route: 'No search', confidence: 0, sources: [],
+      probabilities: { single: 12, multi: 8, fallback: 80 }, responseTimeSec: responseTimeSec(),
     };
   }
+  const answer = extractAnswer(query, relevant);
+  if (!answer) return {
+    answer: REFUSAL_DOCS_MESSAGE, action: 'REFUSE', route: 'No search', confidence: 0,
+    sources: [], probabilities: { single: 12, multi: 8, fallback: 80 }, responseTimeSec: responseTimeSec(),
+  };
 
-  // Case 2: Documents ARE uploaded
-  const isMultiStep =
-    docs.length > 1 &&
-    (qLower.includes('compare') ||
-      qLower.includes('difference') ||
-      qLower.includes(' and ') ||
-      q.length > 65);
-
-  const route = isMultiStep ? 'Multi-step' : 'Single';
-  const probabilities = null;
-
-  const queryTerms = qLower.split(/\W+/).filter((w) => w.length > 2);
-  const scoredDocs = docs
-    .map((doc) => {
-      const hay = `${doc.filename} ${doc.preview || ''}`.toLowerCase();
-      const hits = queryTerms.reduce((acc, term) => (hay.includes(term) ? acc + 1 : acc), 0);
-      return { doc, hits };
-    })
-    .sort((a, b) => b.hits - a.hits);
-
-  const matches = scoredDocs.filter((entry) => entry.hits > 0);
-  if (matches.length === 0) {
-    return {
-      answer: "Mock mode found no matching text. Use the Retrix backend for document retrieval and LLM answers.",
-      action: 'REFUSE',
-      route,
-      confidence: null,
-      sources: [],
-      probabilities: null,
-      responseTimeSec: null,
-    };
-  }
-  const chosenEntries = matches.slice(0, chunksLimit);
-  const chosen = chosenEntries.map((entry) => entry.doc);
-
-  const sources = chosen.map((doc, idx) => ({
-    document_id: doc.id,
-    filename: doc.filename,
-    page: null,
-    score: Number((chosenEntries[idx].hits / Math.max(1, queryTerms.length)).toFixed(3)),
-    snippet:
-      doc.preview && doc.preview.length > 15
-        ? doc.preview.slice(0, 220) + (doc.preview.length > 220 ? '...' : '')
-        : `Matched excerpt inside ${doc.filename} relevant to "${q}".`,
+  const sources = relevant.map((item) => ({
+    document_id: item.doc.id, filename: item.doc.filename,
+    page: item.text.match(/^\[Page (\d+)\]/)?.[1] ? Number(item.text.match(/^\[Page (\d+)\]/)[1]) : null,
+    score: Number(item.coverage.toFixed(3)), snippet: item.text.slice(0, 500),
   }));
-
-  const confidence = Math.max(
-    0,
-    Math.min(0.95, chosen.reduce((sum, doc) => {
-    const match = scoredDocs.find((entry) => entry.doc.id === doc.id);
-      return sum + (match?.hits || 0);
-    }, 0) / Math.max(1, queryTerms.length))
-  );
-  const answer = isMultiStep
-    ? `Synthesized from ${chosen.map((d) => d.filename).join(', ')}:\n\n${sources
-        .map((s, i) => `${i + 1}. (${s.filename}) ${s.snippet}`)
-        .join('\n\n')}`
-    : `Based on ${chosen[0].filename}:\n\n${sources[0].snippet}`;
-
+  const confidence = Math.min(0.98, Math.max(0.25,
+    relevant.reduce((sum, item) => sum + item.coverage, 0) / relevant.length));
   return {
-    answer,
-    action: 'ANSWER',
-    route,
-    confidence,
-    sources,
-    probabilities,
-    responseTimeSec: null,
+    answer, action: 'ANSWER', route, confidence: Number(confidence.toFixed(2)),
+    sources, probabilities, responseTimeSec: responseTimeSec(),
   };
 }
 

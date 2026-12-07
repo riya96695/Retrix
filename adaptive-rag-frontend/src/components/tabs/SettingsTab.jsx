@@ -93,6 +93,12 @@ export default function SettingsTab({
             />
           </label>
 
+          {useMock && (
+            <div className="alert alert-info">
+              Mock mode searches uploaded text locally. It does not include a language model. Turn Mock mode off and run the Retrix API for direct LLM answers; selectable-text PDFs can be parsed in the browser, while scanned PDFs need OCR.
+            </div>
+          )}
+
           <div className="input-group">
             <label htmlFor="settings-chunks" className="input-label">
               Chunks per query (mock mode)
