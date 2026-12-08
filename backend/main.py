@@ -1,21 +1,18 @@
-"""Retrix Backend: FastAPI service for Adaptive RAG with Confidence-Calibrated Routing.
-
-Exposes:
-- GET  /health : Server health check.
-- POST /route  : Confidence-based routing of queries without document retrieval.
-- POST /upload : Upload and chunk TXT documents into the RAG document store.
-- POST /docs   : Alias for /upload (backward compatibility with frontend).
-- POST /ask    : Routed RAG answer generation (NO_RETRIEVAL, SINGLE_STEP, MULTI_STEP, REFUSE).
-"""
+"""Authenticated FastAPI service integrating Retrix, Supabase, and Chroma."""
 import os
 import re
 import sys
-from contextlib import asynccontextmanager
+import logging
+import threading
+import time
+from contextlib import asynccontextmanager, contextmanager
 from typing import Any, Dict, List, Optional
+from uuid import UUID, uuid4
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 # Ensure src/ is accessible for imports using safe absolute paths
@@ -24,11 +21,22 @@ SRC_DIR = os.path.join(ROOT_DIR, "src")
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-# Load environment variables
-load_dotenv()
+# Load backend settings before importing engine modules that read environment values.
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
-# Maximum allowed file upload size: 10 MB
-MAX_FILE_SIZE = 10 * 1024 * 1024
+if __package__:
+    from .auth import AuthConfigurationError, InvalidAccessToken, verify_supabase_access_token
+    from .chroma_store import BGEEmbedder, ChromaStore, create_chroma_collection
+else:
+    from auth import AuthConfigurationError, InvalidAccessToken, verify_supabase_access_token
+    from chroma_store import BGEEmbedder, ChromaStore, create_chroma_collection
+
+# Supabase's documents bucket is limited to 50 MiB.
+MAX_FILE_SIZE = min(
+    int(os.getenv("MAX_FILE_SIZE_BYTES", str(50 * 1024 * 1024))),
+    50 * 1024 * 1024,
+)
+logger = logging.getLogger("retriX.backend")
 
 
 # ==============================================================================
@@ -136,57 +144,247 @@ class MockLLM:
         return f"[MOCK_LLM] {ans}"
 
 
-# ==============================================================================
-# Lifespan: Initialize RagSystem and Retrix Once at Startup
-# ==============================================================================
+class BackendRuntime:
+    """Resources shared by requests; store switching and inference use one lock."""
+
+    def __init__(self, rag, retrix, supabase, collection, embedder, is_mock):
+        self.rag = rag
+        self.retrix = retrix
+        self.supabase = supabase
+        self.collection = collection
+        self.embedder = embedder
+        self.is_mock = is_mock
+        self.lock = threading.RLock()
+        self.stores = {}
+
+    def store_for(self, user_id):
+        user_id = str(user_id)
+        rows = _rows(
+            _execute(
+                self.supabase.table("documents")
+                .select("id")
+                .eq("user_id", user_id)
+                .eq("status", "ready")
+            )
+        )
+        ready_document_ids = {str(row["id"]) for row in rows}
+        if user_id not in self.stores:
+            self.stores[user_id] = ChromaStore(
+                user_id=user_id,
+                collection=self.collection,
+                embedder=self.embedder,
+                ready_document_ids=ready_document_ids,
+            )
+        else:
+            self.stores[user_id].refresh_ready_documents(ready_document_ids)
+        return self.stores[user_id]
+
+
+def create_runtime():
+    """Initialize the engine and backend integrations once, when the app starts."""
+    supabase_url = os.getenv("SUPABASE_URL", "").strip()
+    service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    if not supabase_url or not service_key:
+        raise RuntimeError("SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be configured.")
+
+    from rag import DocStore, RagSystem
+    from route import Retrix, Router
+    from supabase import create_client
+
+    is_mock = os.getenv("MOCK_LLM", "1").strip().lower() in ("1", "true", "yes")
+    if is_mock:
+        model_path = os.path.join(ROOT_DIR, "models", "router.npz")
+        if not os.path.exists(model_path):
+            raise FileNotFoundError("Router model weights are missing.")
+        retrix = Retrix(llm=MockLLM(), router=Router(path=model_path))
+        rag = RagSystem(retrix=retrix, store=DocStore(hybrid=False))
+    else:
+        # A failed Qwen load must fail startup; do not silently substitute MockLLM.
+        retrix = Retrix()
+        rag = RagSystem(retrix)
+
+    supabase = create_client(supabase_url, service_key)
+    persist_directory = os.getenv(
+        "CHROMA_PERSIST_DIRECTORY",
+        os.path.join(ROOT_DIR, "data", "chroma"),
+    )
+    _, collection = create_chroma_collection(persist_directory)
+    embedder = BGEEmbedder(retrix)
+    return BackendRuntime(rag, retrix, supabase, collection, embedder, is_mock)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Initializes models once on startup and keeps them in memory for all requests."""
-    mock_llm_flag = os.getenv("MOCK_LLM", "1").strip().lower() in ("1", "true", "yes")
-    model_path = os.path.join(ROOT_DIR, "models", "router.npz")
-
+    """Create one engine/runtime per process and expose initialization failures safely."""
     try:
-        from rag import DocStore, RagSystem
-        from route import Retrix, Router
-
-        if mock_llm_flag:
-            if not os.path.exists(model_path):
-                raise FileNotFoundError(f"Router model weights not found at: {model_path}")
-            # Real router weights with numpy on CPU
-            router = Router(path=model_path)
-            llm = MockLLM()
-            retrix = Retrix(llm=llm, router=router)
-            # Pure BM25 store on CPU without requiring dense bge-small or GPU
-            doc_store = DocStore(hybrid=False)
-            rag_system = RagSystem(retrix=retrix, store=doc_store)
-            print(f"[Retrix Backend] Initialized in MOCK_LLM mode. Router loaded from {model_path}.")
-        else:
-            try:
-                retrix = Retrix()
-                rag_system = RagSystem(retrix)
-                print("[Retrix Backend] Initialized with real Retrix and RagSystem.")
-            except Exception as e:
-                raise RuntimeError(
-                    f"Failed to initialize real Qwen / Retrix engine: {e}. "
-                    "Ensure PyTorch and Transformers are installed with GPU access, "
-                    "or set MOCK_LLM=1 for local development."
-                )
-
-        app.state.retrix = rag_system.retrix
-        app.state.rag = rag_system
-        app.state.is_mock = mock_llm_flag
+        runtime = create_runtime()
+        app.state.runtime = runtime
+        app.state.rag = runtime.rag
+        app.state.retrix = runtime.retrix
+        app.state.is_mock = runtime.is_mock
         app.state.init_error = None
-    except Exception as err:
-        print(f"[Retrix Backend] Startup Error: {err}")
-        app.state.retrix = None
+    except Exception:
+        logger.exception("Backend startup initialization failed.")
+        app.state.runtime = None
         app.state.rag = None
-        app.state.is_mock = mock_llm_flag
-        app.state.init_error = str(err)
+        app.state.retrix = None
+        app.state.is_mock = os.getenv("MOCK_LLM", "1").strip().lower() in ("1", "true", "yes")
+        app.state.init_error = "Backend initialization failed; check dependencies and configuration."
 
     yield
 
-    # Clean-up on shutdown if needed
-    print("[Retrix Backend] Shutting down.")
+
+def get_runtime():
+    runtime = getattr(app.state, "runtime", None)
+    if runtime is None:
+        raise HTTPException(
+            status_code=503,
+            detail=getattr(app.state, "init_error", None) or "Backend is not initialized.",
+        )
+    return runtime
+
+
+bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def authenticated_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+):
+    if credentials is None:
+        raise HTTPException(
+            status_code=401,
+            detail="A valid Supabase bearer token is required.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    try:
+        return verify_supabase_access_token(credentials.credentials)
+    except AuthConfigurationError:
+        raise HTTPException(status_code=503, detail="JWT verification is not configured.")
+    except InvalidAccessToken:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired bearer token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+@contextmanager
+def user_engine(runtime, user_id):
+    """Select the user's store while preventing cross-user shared-state races."""
+    with runtime.lock:
+        store = runtime.store_for(user_id)
+        runtime.rag.store = store
+        yield store
+
+
+def _execute(query):
+    response = query.execute()
+    return getattr(response, "data", None)
+
+
+def _rows(data):
+    if data is None:
+        return []
+    return data if isinstance(data, list) else [data]
+
+
+def _safe_filename(filename):
+    return (filename or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+
+
+def _validated_storage_path(user_id, document_id, filename, storage_path):
+    safe_filename = _safe_filename(filename)
+    expected_path = f"{user_id}/{document_id}/{safe_filename}"
+    if (
+        not safe_filename
+        or safe_filename != filename
+        or storage_path != expected_path
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Stored document path does not match its owner and document ID.",
+        )
+    return expected_path
+
+
+def extract_document_pages(content, file_type):
+    """Return parsed document text and page-labelled text segments."""
+    if file_type in ("txt", "md"):
+        try:
+            text = content.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise HTTPException(status_code=400, detail="Text file must use UTF-8 encoding.") from exc
+        if not text.strip():
+            raise HTTPException(status_code=400, detail="Document content cannot be empty.")
+        return text, [(None, text)]
+
+    try:
+        import pymupdf
+    except ImportError as exc:
+        raise HTTPException(status_code=503, detail="PDF support requires the PyMuPDF dependency.") from exc
+
+    try:
+        with pymupdf.open(stream=content, filetype="pdf") as pdf:
+            pages = [
+                (page_number, page.get_text("text").strip())
+                for page_number, page in enumerate(pdf, start=1)
+            ]
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="The uploaded PDF could not be read.") from exc
+
+    page_texts = [(page, text) for page, text in pages if text]
+    if not page_texts:
+        raise HTTPException(
+            status_code=422,
+            detail="This PDF contains no extractable text. Scanned/image-only PDFs are not supported.",
+        )
+    return "\n\n".join(text for _, text in page_texts), page_texts
+
+
+def _normalize_action(result):
+    route = str(result.get("route", "")).upper()
+    action = str(result.get("action", "")).upper()
+    return "REFUSE" if route == "REFUSE" or "REFUSE" in action else "ANSWER"
+
+
+def _normalize_route(result, action):
+    searches = max(0, int(result.get("n_searches") or 0))
+    if action == "REFUSE":
+        if searches == 0:
+            return "No search"
+        return "Single" if searches == 1 else "Multi-step"
+
+    raw_route = str(result.get("route", "")).upper()
+    if raw_route in {"NO_RETRIEVAL", "NO SEARCH"} or searches == 0:
+        return "No search"
+    if raw_route in {"MULTI_STEP", "MULTI-STEP"} or searches > 1:
+        return "Multi-step"
+    return "Single"
+
+
+def _normalize_retrieved(items, store):
+    chunks_by_id = {chunk.get("doc_id"): chunk for chunk in store.chunks}
+    retrieved = []
+    for item in items or []:
+        chunk_id = item.get("chunk_id") or item.get("doc_id")
+        source = chunks_by_id.get(chunk_id, {})
+        filename = item.get("filename") or item.get("doc") or source.get("title", "")
+        chunk_text = item.get("chunk") or item.get("text") or ""
+        result = {
+            "chunk_id": chunk_id,
+            "document_id": item.get("document_id") or source.get("document_id"),
+            "filename": filename,
+            "document": filename,
+            "doc": filename,
+            "chunk": chunk_text,
+            "snippet": chunk_text,
+            "score": item.get("score"),
+        }
+        page = item.get("page", source.get("page"))
+        if page is not None:
+            result["page"] = page
+        retrieved.append(result)
+    return retrieved
 
 
 # ==============================================================================
@@ -194,15 +392,17 @@ async def lifespan(app: FastAPI):
 # ==============================================================================
 app = FastAPI(
     title="Retrix Backend API",
-    description="Adaptive RAG with Confidence-Calibrated Routing backend service.",
-    version="1.1.0",
+    description="Adaptive RAG with per-user Supabase and Chroma storage.",
+    version="2.0.0",
     lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
 )
 
-# Configure CORS for React frontend (Vite port 5173 / localhost)
 cors_env = os.getenv("CORS_ORIGINS", "")
 if cors_env.strip():
-    allowed_origins = [o.strip() for o in cors_env.split(",") if o.strip()]
+    allowed_origins = [origin.strip() for origin in cors_env.split(",") if origin.strip()]
 else:
     allowed_origins = [
         "http://localhost:5173",
@@ -220,158 +420,311 @@ app.add_middleware(
 )
 
 
-# ==============================================================================
-# Request Schemas
-# ==============================================================================
 class QueryRequest(BaseModel):
     query: Optional[str] = Field(None, description="User question or query.")
-    question: Optional[str] = Field(None, description="Frontend alias for query.")
+    question: Optional[str] = Field(None, description="Legacy alias for query.")
+    history: List[Dict[str, Any]] = Field(default_factory=list)
 
 
-# ==============================================================================
-# API Endpoints
-# ==============================================================================
 @app.get("/health")
 def health_check():
-    """Health check endpoint to verify backend status."""
+    """Public health endpoint; does not reveal configuration or secret values."""
     if getattr(app.state, "init_error", None):
-        raise HTTPException(
-            status_code=503,
-            detail=f"Backend initialization failed: {app.state.init_error}",
-        )
+        raise HTTPException(status_code=503, detail="Backend initialization failed.")
     return {"status": "ok"}
 
 
-@app.post("/route")
-def route_query(req: QueryRequest):
-    """Route a query using the Retrix router without document retrieval."""
-    q = (req.query or req.question or "").strip()
-    if not q:
-        raise HTTPException(status_code=400, detail="Query cannot be empty.")
-
-    rag = getattr(app.state, "rag", None)
-    retrix = getattr(rag, "retrix", None) if rag else getattr(app.state, "retrix", None)
-    if not retrix:
-        raise HTTPException(
-            status_code=503,
-            detail=f"Model not initialized: {getattr(app.state, 'init_error', 'unknown error')}",
-        )
-
+@app.get("/documents")
+def list_documents(
+    user_id: str = Depends(authenticated_user),
+    runtime: BackendRuntime = Depends(get_runtime),
+):
     try:
-        # Calls the existing Retrix router without retrieval
-        result = retrix.route(q)
-        return result
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Routing execution failed: {str(e)}")
+        with user_engine(runtime, user_id):
+            data = _execute(
+                runtime.supabase.table("documents")
+                .select(
+                    "id,filename,file_type,size_bytes,n_chunks,status,created_at,storage_path"
+                )
+                .eq("user_id", user_id)
+                .order("created_at", desc=True)
+            )
+        return {"documents": _rows(data)}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Failed to list documents.")
+        raise HTTPException(status_code=502, detail="Could not load documents.") from exc
 
 
 @app.post("/upload")
-@app.post("/docs")
-async def upload_document(file: UploadFile = File(...)):
-    """Upload and store a TXT document in the RAG document store.
-    
-    Supports both POST /upload (mentor requirement) and POST /docs (frontend compatibility).
-    """
-    filename = file.filename or ""
-    if not filename.lower().endswith(".txt"):
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported file type for '{filename}'. Only .txt files are supported.",
-        )
-
-    rag = getattr(app.state, "rag", None)
-    if not rag or not getattr(rag, "store", None):
-        raise HTTPException(
-            status_code=503,
-            detail=f"RAG system not initialized: {getattr(app.state, 'init_error', 'unknown error')}",
-        )
+def upload_document(
+    file: UploadFile = File(...),
+    user_id: str = Depends(authenticated_user),
+    runtime: BackendRuntime = Depends(get_runtime),
+):
+    filename = _safe_filename(file.filename)
+    extension = os.path.splitext(filename)[1].lower().lstrip(".")
+    if extension not in {"pdf", "txt", "md"}:
+        raise HTTPException(status_code=400, detail="Only PDF, TXT, and MD files are supported.")
+    if not filename:
+        raise HTTPException(status_code=400, detail="A filename is required.")
 
     try:
-        content_bytes = await file.read()
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to read uploaded file: {str(e)}")
-
-    if len(content_bytes) > MAX_FILE_SIZE:
+        content = file.file.read(MAX_FILE_SIZE + 1)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Could not read the uploaded file.") from exc
+    if len(content) > MAX_FILE_SIZE:
         raise HTTPException(
-            status_code=400,
-            detail=f"File exceeds maximum allowed size of {MAX_FILE_SIZE // (1024 * 1024)} MB.",
+            status_code=413,
+            detail=f"File exceeds the {MAX_FILE_SIZE // (1024 * 1024)} MB size limit.",
         )
-
-    if not content_bytes or not content_bytes.strip():
+    if not content:
         raise HTTPException(status_code=400, detail="Document content cannot be empty.")
 
-    # Decode safely with UTF-8
-    try:
-        text = content_bytes.decode("utf-8")
-    except UnicodeDecodeError:
+    text, page_texts = extract_document_pages(content, extension)
+    document_id = str(uuid4())
+    storage_path = f"{user_id}/{document_id}/{filename}"
+    content_types = {
+        "pdf": "application/pdf",
+        "txt": "text/plain",
+        "md": "text/markdown",
+    }
+
+    storage_uploaded = False
+    with user_engine(runtime, user_id) as store:
         try:
-            text = content_bytes.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            raise HTTPException(status_code=400, detail="File is not valid UTF-8 text.")
+            runtime.supabase.storage.from_("documents").upload(
+                storage_path,
+                content,
+                file_options={"content-type": content_types[extension], "upsert": "false"},
+            )
+            storage_uploaded = True
+            inserted = _execute(
+                runtime.supabase.table("documents")
+                .insert(
+                    {
+                        "id": document_id,
+                        "user_id": user_id,
+                        "filename": filename,
+                        "storage_path": storage_path,
+                        "file_type": extension,
+                        "size_bytes": len(content),
+                        "n_chunks": 0,
+                        "status": "processing",
+                    }
+                )
+                .select("id,filename,file_type,size_bytes,created_at")
+            )
+            n_chunks = store.add_text(
+                filename,
+                text,
+                document_id=document_id,
+                page_texts=page_texts,
+                ready=False,
+            )
+            ready_rows = _rows(
+                _execute(
+                    runtime.supabase.table("documents")
+                    .update({"n_chunks": n_chunks, "status": "ready"})
+                    .eq("id", document_id)
+                    .eq("user_id", user_id)
+                    .select("id")
+                )
+            )
+            if not ready_rows:
+                raise RuntimeError("Document metadata could not be marked ready.")
+            runtime.store_for(user_id)
+            document_rows = _rows(inserted)
+            document = document_rows[0] if document_rows else {}
+            document.update(
+                {
+                    "id": document_id,
+                    "filename": filename,
+                    "file_type": extension,
+                    "size_bytes": len(content),
+                    "n_chunks": n_chunks,
+                    "status": "ready",
+                    "storage_path": storage_path,
+                }
+            )
+            return {"document": document}
+        except Exception as exc:
+            cleanup_failed = False
+            store.revoke_document(document_id)
+            try:
+                store.delete_document(document_id)
+            except Exception:
+                cleanup_failed = True
+                logger.exception("Failed to remove partial Chroma chunks.")
+            if storage_uploaded:
+                try:
+                    runtime.supabase.storage.from_("documents").remove([storage_path])
+                except Exception:
+                    cleanup_failed = True
+                    logger.exception("Failed to remove a partial Storage upload.")
+            try:
+                _execute(
+                    runtime.supabase.table("documents")
+                    .update({"status": "failed", "n_chunks": 0})
+                    .eq("id", document_id)
+                    .eq("user_id", user_id)
+                )
+            except Exception:
+                cleanup_failed = True
+                logger.exception("Failed to mark partial document metadata as failed.")
+            try:
+                runtime.store_for(user_id)
+            except Exception:
+                cleanup_failed = True
+                logger.exception("Failed to refresh ready document filters after upload failure.")
+            logger.exception("Document upload/indexing failed.")
+            detail = "Document upload or indexing failed."
+            if cleanup_failed:
+                detail += " Partial cleanup also failed; contact support."
+            raise HTTPException(status_code=502, detail=detail) from exc
 
-    if not text.strip():
-        raise HTTPException(status_code=400, detail="Document content cannot be empty.")
+
+@app.delete("/documents/{document_id}")
+def delete_document(
+    document_id: str,
+    user_id: str = Depends(authenticated_user),
+    runtime: BackendRuntime = Depends(get_runtime),
+):
+    try:
+        UUID(document_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Document ID must be a UUID.") from exc
 
     try:
-        # Call the existing RAG document store add_text method
-        n_chunks = rag.store.add_text(filename, text)
-        return {
-            "n_chunks": n_chunks,
-            # Additional keys for frontend compatibility
-            "chunks": n_chunks,
-            "chunks_added": n_chunks,
-            "filename": filename,
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to index document: {str(e)}")
+        with user_engine(runtime, user_id) as store:
+            document_id = str(UUID(document_id))
+            rows = _rows(
+                _execute(
+                    runtime.supabase.table("documents")
+                    .select("id,filename,storage_path")
+                    .eq("id", document_id)
+                    .eq("user_id", user_id)
+                    .limit(1)
+                )
+            )
+            if not rows:
+                raise HTTPException(status_code=404, detail="Document not found.")
+            storage_path = _validated_storage_path(
+                user_id,
+                document_id,
+                rows[0]["filename"],
+                rows[0]["storage_path"],
+            )
+            status_rows = _rows(
+                _execute(
+                    runtime.supabase.table("documents")
+                    .update({"status": "failed"})
+                    .eq("id", document_id)
+                    .eq("user_id", user_id)
+                    .select("id")
+                )
+            )
+            if not status_rows:
+                raise RuntimeError("Document could not be made unavailable for deletion.")
+            runtime.store_for(user_id)
+            runtime.supabase.storage.from_("documents").remove([storage_path])
+            store.delete_document(document_id)
+            _execute(
+                runtime.supabase.table("documents")
+                .delete()
+                .eq("id", document_id)
+                .eq("user_id", user_id)
+            )
+        return {"deleted": True, "id": document_id}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Document deletion failed.")
+        raise HTTPException(
+            status_code=502,
+            detail="Could not fully delete document data.",
+        ) from exc
+
+
+@app.post("/route")
+def route_query(
+    req: QueryRequest,
+    user_id: str = Depends(authenticated_user),
+    runtime: BackendRuntime = Depends(get_runtime),
+):
+    query = (req.query or req.question or "").strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Query cannot be empty.")
+    try:
+        with user_engine(runtime, user_id):
+            return runtime.retrix.route(query)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Query routing failed.")
+        raise HTTPException(status_code=500, detail="Query routing failed.") from exc
 
 
 @app.post("/ask")
-def ask_question(req: QueryRequest):
-    """Execute routed RAG pipeline for the query and return the answer with evidence.
-    
-    Calls rag_system.ask(query) and passes through every engine field including:
-    route, action, probs, final_answer, n_searches, answer_confidence, confident,
-    retrieved, note, and query_gate (preserving null values).
-    """
-    q = (req.query or req.question or "").strip()
-    if not q:
+def ask_question(
+    req: QueryRequest,
+    user_id: str = Depends(authenticated_user),
+    runtime: BackendRuntime = Depends(get_runtime),
+):
+    query = (req.query or req.question or "").strip()
+    if not query:
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
 
-    rag = getattr(app.state, "rag", None)
-    if not rag:
-        raise HTTPException(
-            status_code=503,
-            detail=f"RAG system not initialized: {getattr(app.state, 'init_error', 'unknown error')}",
-        )
-
+    started_at = time.perf_counter()
     try:
-        # Call the existing RagSystem.ask method
-        result = rag.ask(q)
+        with user_engine(runtime, user_id) as store:
+            result = runtime.rag.ask(query)
+            action = _normalize_action(result)
+            route = _normalize_route(result, action)
+            final_answer = (
+                "Sorry, I don't know"
+                if action == "REFUSE"
+                else str(result.get("final_answer") or "")
+            )
+            retrieved = _normalize_retrieved(result.get("retrieved"), store)
+            response_time_sec = round(time.perf_counter() - started_at, 4)
+            answer_confidence = result.get("answer_confidence")
+            message = {
+                "user_id": user_id,
+                "question": query,
+                "answer": final_answer,
+                "route": route,
+                "action": action,
+                "query_gate": result.get("query_gate"),
+                "n_searches": max(0, int(result.get("n_searches") or 0)),
+                "answer_confidence": answer_confidence,
+                "confident": result.get("confident"),
+                "sources": retrieved,
+                "latency_ms": round(response_time_sec * 1000),
+            }
+            _execute(runtime.supabase.table("messages").insert(message))
 
-        # Preserve every field returned by the engine using **result,
-        # explicitly ensuring action, answer_confidence, and confident are present (including nulls),
-        # while keeping frontend compatibility aliases (answer, chunks).
-        response_data = {
-            **result,
-            "action": result.get("action", None),
-            "answer_confidence": result.get("answer_confidence", None),
-            "confident": result.get("confident", None),
-            # Frontend compatibility aliases
-            "answer": result.get("final_answer", ""),
-            "chunks": [
-                {
-                    "id": c.get("chunk_id"),
-                    "text": c.get("chunk"),
-                    "source": c.get("doc"),
-                    "score": c.get("score"),
-                }
-                for c in result.get("retrieved", [])
-            ],
-        }
-        return response_data
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"RAG execution failed: {str(e)}")
+            return {
+                "final_answer": final_answer,
+                "answer": final_answer,
+                "action": action,
+                "route": route,
+                "probs": result.get("probs"),
+                "retrieved": retrieved,
+                "answer_confidence": answer_confidence,
+                "confident": result.get("confident"),
+                "response_time_sec": response_time_sec,
+                "responseTimeSec": response_time_sec,
+                "model_mode": "mock" if runtime.is_mock else "qwen",
+                "sources": retrieved,
+                "confidence": result.get("confidence"),
+            }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("RAG request or message persistence failed.")
+        raise HTTPException(status_code=502, detail="Could not complete the RAG request.") from exc
 
 
 if __name__ == "__main__":

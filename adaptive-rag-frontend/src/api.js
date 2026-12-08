@@ -403,8 +403,25 @@ export async function uploadDocument(file, { accessToken, userId } = {}) {
         .single();
 
       if (insertError) {
-        await supabase.storage.from('documents').remove([storagePath]);
-        throw new Error(insertError.message || 'Failed to save document metadata.');
+        const metadataMessage =
+          insertError.message || 'Failed to save document metadata.';
+        let cleanupError = null;
+        try {
+          const { error } = await supabase.storage
+            .from('documents')
+            .remove([storagePath]);
+          cleanupError = error;
+        } catch (error) {
+          cleanupError = error;
+        }
+        if (cleanupError) {
+          const cleanupMessage =
+            cleanupError.message || 'Storage cleanup request failed.';
+          throw new Error(
+            `${metadataMessage} The uploaded file could not be removed from Storage: ${cleanupMessage}`
+          );
+        }
+        throw new Error(metadataMessage);
       }
 
       writePreviewCache(userId, insertedRow.id, preview);
@@ -452,31 +469,70 @@ export async function uploadTextDocument(
 
 export async function deleteDocument(
   documentId,
-  { accessToken, userId, storagePath } = {}
+  { accessToken, userId } = {}
 ) {
   const { useMock, apiBaseUrl } = getRuntimeSettings();
   if (useMock) {
     if (canUseSupabaseStorage(userId)) {
-      let pathToDelete = storagePath;
-      if (!pathToDelete) {
-        const { data: docRow } = await supabase
-          .from('documents')
-          .select('storage_path')
-          .eq('id', documentId)
-          .maybeSingle();
-        pathToDelete = docRow?.storage_path || null;
+      const { data: docRow, error: lookupError } = await supabase
+        .from('documents')
+        .select('*')
+        .eq('id', documentId)
+        .eq('user_id', userId)
+        .maybeSingle();
+      if (lookupError) {
+        throw new Error(lookupError.message || 'Failed to load document.');
+      }
+
+      if (!docRow) {
+        removePreviewCache(userId, documentId);
+        return { deleted: true, id: documentId };
       }
 
       const { error: deleteError } = await supabase
         .from('documents')
         .delete()
-        .eq('id', documentId);
+        .eq('id', documentId)
+        .eq('user_id', userId);
       if (deleteError) {
         throw new Error(deleteError.message || 'Failed to delete document.');
       }
 
-      if (pathToDelete) {
-        await supabase.storage.from('documents').remove([pathToDelete]);
+      if (docRow.storage_path) {
+        let storageError = null;
+        try {
+          const { error } = await supabase.storage
+            .from('documents')
+            .remove([docRow.storage_path]);
+          storageError = error;
+        } catch (error) {
+          storageError = error;
+        }
+
+        if (storageError) {
+          let restoreError = null;
+          try {
+            const { error } = await supabase
+              .from('documents')
+              .insert(docRow);
+            restoreError = error;
+          } catch (error) {
+            restoreError = error;
+          }
+
+          const storageMessage =
+            storageError.message || 'Storage cleanup request failed.';
+          if (restoreError) {
+            const restoreMessage =
+              restoreError.message || 'Database record restoration failed.';
+            throw new Error(
+              `Failed to remove the document from Storage: ${storageMessage}. The document record could not be restored: ${restoreMessage}.`
+            );
+          }
+          throw new Error(
+            `Failed to remove the document from Storage: ${storageMessage}. The document record was restored.`
+          );
+        }
       }
       removePreviewCache(userId, documentId);
       return { deleted: true, id: documentId };
@@ -670,6 +726,8 @@ export async function fetchMessageHistory({ userId } = {}) {
 }
 
 export async function saveMessageRecord({ userId, query, result } = {}) {
+  // The live backend persists each answer; only mock mode writes directly here.
+  if (!getRuntimeSettings().useMock) return null;
   if (!canUseSupabaseStorage(userId) || !result) return null;
 
   const route = toValidDbRoute(result.route);
@@ -724,24 +782,47 @@ export async function clearMessageHistory({ userId } = {}) {
   }
 }
 
-export async function clearAllUserData({ userId } = {}) {
+export async function clearAllUserData({ userId, accessToken } = {}) {
   localStorage.removeItem(mockDocsKey(userId || 'demo'));
   localStorage.removeItem(previewCacheKey(userId || 'demo'));
 
   if (!canUseSupabaseStorage(userId)) return;
 
-  const { data: docs } = await supabase
+  if (!getRuntimeSettings().useMock) {
+    const docs = await fetchDocuments({ accessToken, userId });
+    for (const doc of docs) {
+      await deleteDocument(doc.id, { accessToken, userId });
+    }
+    await clearMessageHistory({ userId });
+    return;
+  }
+
+  const { data: docs, error: listError } = await supabase
     .from('documents')
     .select('storage_path')
     .eq('user_id', userId);
+  if (listError) {
+    throw new Error(listError.message || 'Failed to load documents for reset.');
+  }
 
   const paths = (docs || []).map((d) => d.storage_path).filter(Boolean);
   if (paths.length > 0) {
-    await supabase.storage.from('documents').remove(paths);
+    const { error: storageError } = await supabase.storage
+      .from('documents')
+      .remove(paths);
+    if (storageError) {
+      throw new Error(storageError.message || 'Failed to remove uploaded documents.');
+    }
   }
 
-  await supabase.from('documents').delete().eq('user_id', userId);
-  await supabase.from('messages').delete().eq('user_id', userId);
+  const { error: documentsError } = await supabase
+    .from('documents')
+    .delete()
+    .eq('user_id', userId);
+  if (documentsError) {
+    throw new Error(documentsError.message || 'Failed to remove document records.');
+  }
+  await clearMessageHistory({ userId });
 }
 
 export function seedSampleMockData(userId) {
