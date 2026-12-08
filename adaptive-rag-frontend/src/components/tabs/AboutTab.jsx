@@ -39,7 +39,7 @@ export default function AboutTab() {
           <div>
             <strong style={{ fontSize: 13.5 }}>4. Reward-trained router</strong>
             <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-              Routes between No search, Single-step, Multi-step retrieval, or
+              Routes between No search, Simple retrieval, Complex retrieval, or
               REFUSE.
             </div>
           </div>
@@ -67,16 +67,16 @@ export default function AboutTab() {
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
             <span className="badge badge-single" style={{ minWidth: 112 }}>
-              Single
+              Simple
             </span>
             <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-              Single-step retrieval from your uploaded documents.
+              One retrieval pass over your uploaded documents.
             </span>
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
             <span className="badge badge-multi" style={{ minWidth: 112 }}>
-              Multi-step
+              Complex
             </span>
             <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
               Iterative retrieval across multiple sections or documents.

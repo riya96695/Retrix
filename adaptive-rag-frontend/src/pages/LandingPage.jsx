@@ -89,8 +89,8 @@ export default function LandingPage() {
             </div>
             <h2 className="feature-title">Adaptive Routing</h2>
             <p className="feature-desc">
-              Transparently inspect whether each answer used No search, Single,
-              or Multi-step retrieval directly beneath the response.
+            Transparently inspect whether each answer used No search, Simple,
+            or Complex retrieval directly beneath the response.
             </p>
           </article>
         </section>

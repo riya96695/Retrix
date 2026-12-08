@@ -1,5 +1,4 @@
 import {
-  ArrowLeft,
   CheckCircle2,
   Clock,
   FileText,
@@ -11,7 +10,6 @@ import {
 export default function ResultsTab({
   selectedResult,
   queryLogs,
-  onNavigateTab,
   onPreviewChunk,
 }) {
   const result = selectedResult || queryLogs[0] || null;
@@ -29,15 +27,6 @@ export default function ResultsTab({
             No query results to inspect yet. Ask a question in the{' '}
             <strong>Query</strong> tab first.
           </span>
-        </div>
-        <div style={{ marginTop: 14 }}>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => onNavigateTab('query')}
-          >
-            Go to Query
-          </button>
         </div>
       </section>
     );
@@ -82,14 +71,6 @@ export default function ResultsTab({
             </div>
           </div>
 
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={() => onNavigateTab('query')}
-          >
-            <ArrowLeft size={13} />
-            <span>Back to Query</span>
-          </button>
         </div>
 
         {result.modelMode === 'demo' && (
@@ -97,6 +78,13 @@ export default function ResultsTab({
             Mentor demo simulation: the answer, confidence, probability, and response time below are curated sample values, not live model output.
           </div>
         )}
+
+        <section className={`answer-hero ${isRefused ? 'answer-hero-refusal' : ''}`}>
+          <div className="answer-card-label">
+            {isRefused ? 'Response' : 'Answer'}
+          </div>
+          <div className="answer-hero-text">{result.answer || 'No answer was returned.'}</div>
+        </section>
 
         <div className="kpi-grid-5">
           <div className="kpi-card" style={{ cursor: 'default' }}>
@@ -117,7 +105,13 @@ export default function ResultsTab({
                           : 'badge-nosearch'
                   }`}
                 >
-                  {result.route}
+                  {result.action === 'REFUSE'
+                    ? 'REFUSE'
+                    : result.route === 'Single'
+                      ? 'Simple'
+                      : result.route === 'Multi-step'
+                        ? 'Complex'
+                        : result.route}
                 </span>
               </div>
             </div>
@@ -189,21 +183,6 @@ export default function ResultsTab({
                 {result.query}
               </div>
             </div>
-            <div>
-              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                Generated Response
-              </div>
-              <div
-                style={{
-                  fontSize: 13,
-                  color: 'var(--text-secondary)',
-                  marginTop: 4,
-                  whiteSpace: 'pre-wrap',
-                }}
-              >
-                {result.answer}
-              </div>
-            </div>
           </div>
         </section>
 
@@ -213,7 +192,7 @@ export default function ResultsTab({
           </h3>
           <div className="prob-list">
             <div className="prob-row">
-              <span>Single-step</span>
+              <span>Simple</span>
               <div className="prob-track">
                 <div
                   className="prob-fill cyan"
@@ -223,7 +202,7 @@ export default function ResultsTab({
                 <span>{result.probabilities?.single == null ? '—' : `${result.probabilities.single}%`}</span>
             </div>
             <div className="prob-row">
-              <span>Multi-step</span>
+              <span>Complex</span>
               <div className="prob-track">
                 <div
                   className="prob-fill coral"
@@ -311,7 +290,7 @@ export default function ResultsTab({
               <span>{noSearchCount}</span>
             </div>
             <div className="prob-row">
-              <span>Single</span>
+              <span>Simple</span>
               <div className="prob-track">
                 <div
                   className="prob-fill cyan"
@@ -323,7 +302,7 @@ export default function ResultsTab({
               <span>{singleCount}</span>
             </div>
             <div className="prob-row">
-              <span>Multi-step</span>
+              <span>Complex</span>
               <div className="prob-track">
                 <div
                   className="prob-fill coral"

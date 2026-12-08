@@ -21,7 +21,6 @@ import OverviewTab from '../components/tabs/OverviewTab';
 import QueryTab from '../components/tabs/QueryTab';
 import ResultsTab from '../components/tabs/ResultsTab';
 import SettingsTab from '../components/tabs/SettingsTab';
-import { MENTOR_DEMO_SCENARIOS } from '../demoScenarios';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 
@@ -244,55 +243,12 @@ export default function DashboardPage() {
       setMessages((prev) => [...prev, assistantMsg]);
       setQueryLogs((prev) => [telemetry, ...prev]);
       setSelectedResult(telemetry);
-      setActiveTab('results');
+      setActiveTab('query');
     } catch (err) {
       setChatError(err.message || 'Failed to process query.');
     } finally {
       setSending(false);
     }
-  };
-
-  const handleInspectQuery = (telemetryItem) => {
-    setSelectedResult(telemetryItem);
-    setActiveTab('results');
-  };
-
-  const handleRunDemoScenario = (scenario) => {
-    const id = `demo_${scenario.id}_${Date.now()}`;
-    const telemetry = {
-      id,
-      query: scenario.query,
-      answer: scenario.answer,
-      action: scenario.action,
-      route: scenario.route,
-      confidence: scenario.confidence,
-      responseTimeSec: scenario.responseTimeSec,
-      probabilities: scenario.probabilities,
-      sources: scenario.sources,
-      modelMode: 'demo',
-    };
-
-    setChatError('');
-    setMessages((previous) => [
-      ...previous,
-      { id: `${id}_user`, role: 'user', content: scenario.query },
-      {
-        id: `${id}_assistant`,
-        role: 'assistant',
-        content: scenario.answer,
-        action: scenario.action,
-        route: scenario.route,
-        confidence: scenario.confidence,
-        responseTimeSec: scenario.responseTimeSec,
-        modelMode: 'demo',
-        usedDocuments: scenario.sources.length > 0,
-        sources: scenario.sources,
-        telemetry,
-      },
-    ]);
-    setQueryLogs((previous) => [telemetry, ...previous]);
-    setSelectedResult(telemetry);
-    setActiveTab('results');
   };
 
   const handleGoToQueryFromDoc = (doc) => {
@@ -443,7 +399,6 @@ export default function DashboardPage() {
                 queryLogs={queryLogs}
                 latestResult={selectedResult}
                 onNavigateTab={setActiveTab}
-                onInspectQuery={handleInspectQuery}
                 onPreviewChunk={(src) =>
                   setPreviewItem({
                     title: src.filename,
@@ -483,8 +438,6 @@ export default function DashboardPage() {
                 documents={documents}
                 messages={messages}
                 isMockMode={runtimeSettings.useMock}
-                demoScenarios={MENTOR_DEMO_SCENARIOS}
-                onRunDemoScenario={handleRunDemoScenario}
                 sending={sending}
                 chatError={chatError}
                 notice={queryNotice}
@@ -497,7 +450,6 @@ export default function DashboardPage() {
                 }}
                 latestResult={selectedResult}
                 queryLogs={queryLogs}
-                onInspectQuery={handleInspectQuery}
                 onPreviewChunk={(src) =>
                   setPreviewItem({
                     title: src.filename,
@@ -513,7 +465,6 @@ export default function DashboardPage() {
               <ResultsTab
                 selectedResult={selectedResult}
                 queryLogs={queryLogs}
-                onNavigateTab={setActiveTab}
                 onPreviewChunk={(src) =>
                   setPreviewItem({
                     title: src.filename,

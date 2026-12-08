@@ -764,7 +764,7 @@ export function seedSampleMockData(userId) {
       chunks: 6,
       created_at: new Date().toISOString(),
       preview:
-        'Adaptive RAG routes queries across No search (direct LLM), Single-step retrieval, and Multi-step iterative retrieval, returning REFUSE when confidence is below threshold.',
+        'Adaptive RAG routes queries across No search (direct LLM), Simple retrieval, and Complex iterative retrieval, returning REFUSE when confidence is below threshold.',
     },
   ];
   writeMockDocs(userId, sampleDocs);
