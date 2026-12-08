@@ -1,333 +1,143 @@
-# Retrix Backend Service
+# Retrix backend
 
-FastAPI-powered backend for **Retrix: Adaptive RAG with Self-Correcting Retrieval via Confidence-Calibrated Routing**.
+The backend is a FastAPI service that connects the Retrix engine to Supabase and
+Chroma. Supabase Auth identifies the caller, Supabase Storage keeps the original
+uploaded file, Postgres stores document metadata and chat history, and Chroma
+stores per-user text chunks and BGE-small embeddings.
 
-The backend serves the router and RAG pipeline as an HTTP API, allowing user queries to be routed dynamically between:
-- `NO_RETRIEVAL`: Direct LLM answer without document search.
-- `SINGLE_STEP`: Single BM25 search over user document chunks.
-- `MULTI_STEP`: Multi-round iterative search with search query formulation.
+The backend uses the existing engine in `src/`. It does not change the engine's
+SIMPLE/COMPLEX routing decisions. `MOCK_LLM=1` substitutes the answer generator
+only; it does not skip authentication, Supabase, Chroma, or BGE embeddings.
 
----
+## Before starting
 
-## 1. Prerequisites
+1. Use Python 3.10 or later.
+2. Set up the Supabase project using the SQL files in
+   `adaptive-rag-database/sql/` (`001_tables.sql`, `002_rls.sql`, and
+   `003_storage.sql`).
+3. Install the root requirements for the existing Retrix engine, then backend
+   requirements:
 
-- **Operating System**: Windows (PowerShell), macOS, or Linux.
-- **Python**: Python 3.10 or newer (tested with Python 3.14).
-- **Git**: Installed and configured.
-- **Model weights**: `models/router.npz` (already in the repository).
-
----
-
-## 2. Python Environment Setup
-
-Open **Windows PowerShell** in the repository root (`c:\Users\priya\Retrix`):
-
-```powershell
-# Check Python installation
-python --version
-
-# (Optional but recommended) Create a virtual environment
-python -m venv venv
-
-# Activate the virtual environment in PowerShell
-.\venv\Scripts\Activate.ps1
-```
-
-> **Note**: If PowerShell shows a script execution error (`Execution_Policies`), run:
-> ```powershell
-> Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
-> ```
-
----
-
-## 3. Dependency Installation
-
-Install the required backend packages:
-
-```powershell
-pip install -r backend/requirements.txt
-```
-
-Backend packages:
-- `fastapi`: Web framework.
-- `uvicorn`: ASGI web server.
-- `python-multipart`: For processing file uploads (`POST /docs`).
-- `pydantic`: Request/response validation.
-- `python-dotenv`: Environment variable management.
-- `numpy`: Router MLP inference (CPU).
-- `httpx`: HTTP client for testing.
-
----
-
-## 4. Environment Configuration (.env)
-
-Copy the provided example file to create your local `.env`:
-
-```powershell
-Copy-Item backend\.env.example backend\.env
-```
-
-Default contents:
-
-```ini
-# Retrix Backend Environment Configuration
-
-# Set MOCK_LLM=1 to run locally on CPU/laptop without GPU or Qwen2.5-3B.
-# The real Router (models/router.npz) and BM25 index are still executed!
-MOCK_LLM=1
-
-# Allowed CORS origins for the frontend (Vite React app defaults to port 5173)
-CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000
-
-# Server host and port
-HOST=0.0.0.0
-PORT=8000
-```
-
----
-
-## 5. How to Enable Mock Mode vs Real Model Mode
-
-### Local Development / Laptop Mode (`MOCK_LLM=1` - Default)
-Local laptops often lack a dedicated GPU (e.g., Nvidia T4 / A100) or 8GB+ VRAM required to load `Qwen/Qwen2.5-3B-Instruct`.
-- Keep `MOCK_LLM=1` in `backend/.env` or set it in PowerShell:
-  ```powershell
-  $env:MOCK_LLM="1"
-  ```
-- **What happens**:
-  - The **real router** (`models/router.npz`) is loaded and calculates exact route probabilities on your CPU using NumPy.
-  - The **real BM25 document store** chunks and indexes your uploaded documents.
-  - LLM token generation uses a lightweight mock adapter with realistic token log-probability confidence features matching the training data distribution.
-  - Mock answers are clearly prefixed with `[MOCK_LLM]`.
-
-### Real Model Inference Mode (`MOCK_LLM=0` - Kaggle / Colab / GPU Server)
-When running on a machine with CUDA GPU:
-1. Install PyTorch and Transformers:
    ```powershell
-   pip install torch transformers
+   python -m pip install -r requirements.txt
+   python -m pip install -r backend\requirements.txt
    ```
-2. Set `MOCK_LLM=0` in `.env`:
+
+   The root requirements include PyTorch and Transformers. On a machine with a
+   CUDA GPU, follow PyTorch's official installation instructions to select a
+   compatible CUDA build.
+4. Copy the example configuration and fill it in locally:
+
    ```powershell
-   $env:MOCK_LLM="0"
+   Copy-Item backend\.env.example backend\.env
    ```
-3. Start the server. It will load `Qwen/Qwen2.5-3B-Instruct` onto your GPU.
 
----
+   Required variables:
 
-## 6. How to Start the FastAPI Server
+   - `SUPABASE_URL`: project URL.
+   - `SUPABASE_SERVICE_ROLE_KEY`: backend-only service-role key. Never put it in
+     frontend code, commit it, or share it.
+   - `MOCK_LLM`: `1` for the development answer generator; `0` to load Qwen.
 
-From the repository root, run:
+   JWT settings:
+
+   - Asymmetric Supabase JWTs use `SUPABASE_JWKS_URL`, or the JWKS endpoint
+     derived from `SUPABASE_URL`. The issuer is derived from `SUPABASE_URL`
+     unless `SUPABASE_JWT_ISSUER` is set.
+   - `SUPABASE_JWT_AUDIENCE` defaults to `authenticated`.
+   - For legacy HS256 tokens only, set `SUPABASE_JWT_SECRET` in the local
+     backend `.env`. Never put it in the frontend.
+
+   Optional settings are `CORS_ORIGINS` (comma-separated frontend origins),
+   `CHROMA_PERSIST_DIRECTORY` (defaults to `data\chroma` under the repository),
+   and `MAX_FILE_SIZE_BYTES` (defaults to 50 MiB; the backend caps this at the
+   Supabase Storage bucket limit).
+
+## Run the backend
+
+From the repository root in PowerShell:
 
 ```powershell
-python backend/main.py
+python backend\main.py
 ```
 
-Or using `uvicorn` with auto-reload enabled:
+Or:
 
 ```powershell
-uvicorn backend.main:app --reload --port 8000
+python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000
 ```
 
-You will see:
+The first real-model startup downloads Qwen and BGE model files from Hugging
+Face if they are not cached. `MOCK_LLM=0` does not fall back to mock answers if
+Qwen initialization fails. A GPU is recommended for Qwen2.5-7B-Instruct; this
+backend does not require Kaggle or Colab specifically, but a local machine needs
+enough memory and the appropriate PyTorch installation.
+
+`GET /health` is public. Every other endpoint requires:
+
 ```text
-[Retrix Backend] Initialized in MOCK_LLM mode. Router loaded from .../models/router.npz.
-INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
+Authorization: Bearer <Supabase access token>
 ```
 
-Interactive API documentation (Swagger UI) is available in your browser at:
-- **Swagger Docs**: http://localhost:8000/docs
-- **Redoc**: http://localhost:8000/redoc
+The API validates the token's signature, issuer, audience, and expiry, and uses
+its `sub` claim as the user ID. It never trusts a user ID supplied in a request
+body.
 
----
+## API
 
-## 7. API Endpoints
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/health` | Public health check. |
+| `GET` | `/documents` | List the authenticated user's document metadata. |
+| `POST` | `/upload` | Upload a PDF, TXT, or MD file using multipart field `file`. |
+| `DELETE` | `/documents/{id}` | Delete an owned document, its Storage object, and its Chroma chunks. |
+| `POST` | `/ask` | Ask a question with JSON `{ "query": "...", "history": [] }`. |
 
-### 1. `GET /health`
-Verifies that the backend server is running and initialized.
+`/ask` returns `final_answer`, normalized `action` (`ANSWER` or `REFUSE`),
+normalized `route` (`No search`, `Single`, or `Multi-step`), `probs`,
+`retrieved`, `answer_confidence`, and `response_time_sec`. A refusal is displayed
+as `"Sorry, I don't know"`. `answer_confidence` and `confident` remain `null`
+when the engine does not produce them, including its COMPLEX path. Conversation
+history is accepted for API compatibility; the current engine processes only
+the current question. The response also includes `answer`, `sources`,
+`confidence`, `responseTimeSec`, and `model_mode` aliases/metadata consumed by
+the current frontend.
 
-- **Request**: `GET http://localhost:8000/health`
-- **Response** (`200 OK`):
-  ```json
-  {
-    "status": "ok"
-  }
-  ```
+## Data handling
 
----
+- Original files are stored in the private `documents` bucket at
+  `{user_id}/{document_id}/{filename}`.
+- `documents` contains metadata and status, not document text.
+- PDF, TXT, and MD contents are split into chunks and embedded using the
+  existing BGE-small implementation in `src/embed.py`. Chunks, embeddings, and
+  user/document metadata are stored in Chroma. Dense results and the engine's
+  BM25 results are combined using the same reciprocal-rank fusion constants
+  as `src/live_hybrid.py`. Searches filter by the authenticated `user_id` and
+  only include chunks belonging to `ready` documents.
+- PDF text extraction keeps page numbers. PDFs with no selectable text, such
+  as scanned/image-only files, are rejected with a clear error.
+- The backend uses the existing `documents` and `messages` Postgres tables. It
+  does not create or use a `query_log` table.
+- Because the backend uses a service-role key, it checks document ownership in
+  backend code even though that key bypasses Supabase RLS. Before deleting a
+  Storage object it also validates that the stored path exactly matches
+  `{user_id}/{document_id}/{filename}`. A document is marked failed before
+  deletion begins so incomplete cleanup cannot leave its chunks searchable.
+- The engine has shared mutable store state. A process-wide lock protects user
+  store selection and the complete route/answer operation.
 
-### 2. `POST /route`
-Classifies a query using the Retrix router without performing document retrieval.
+## Tests
 
-- **Request**: `POST http://localhost:8000/route`
-- **Headers**: `Content-Type: application/json`
-- **Body**:
-  ```json
-  {
-    "query": "What is machine learning?"
-  }
-  ```
-- **Response** (`200 OK`):
-  ```json
-  {
-    "route": "SINGLE_STEP",
-    "probs": {
-      "NO_RETRIEVAL": 0.0,
-      "SINGLE_STEP": 0.8242,
-      "MULTI_STEP": 0.1758
-    },
-    "hypothetical_answer": "[MOCK_LLM] Direct answer for: What is machine learning?",
-    "confidence": {
-      "mean_lp": -1.8,
-      "min_lp": -3.2,
-      "first_lp": -2.5,
-      "first_ent": 4.5,
-      "n_tok": 25
-    }
-  }
-  ```
-
----
-
-### 3. `POST /upload` (and `POST /docs`)
-Uploads and indexes a plain-text document (`.txt`) into the BM25 retrieval store.
-- Both `POST /upload` and `POST /docs` point to the same handler for compatibility.
-- Maximum file size: 10 MB.
-
-- **Request**: `POST http://localhost:8000/upload` (or `http://localhost:8000/docs`)
-- **Headers**: `Content-Type: multipart/form-data`
-- **Body**: Form data with field `file` containing a `.txt` file.
-- **Response** (`200 OK`):
-  ```json
-  {
-    "n_chunks": 2,
-    "chunks": 2,
-    "chunks_added": 2,
-    "filename": "sample.txt"
-  }
-  ```
-
----
-
-### 4. `POST /ask`
-Executes routed RAG. The router decides whether retrieval is needed (`NO_RETRIEVAL`, `SINGLE_STEP`, `MULTI_STEP`, or `REFUSE`), searches uploaded documents if needed, and returns the final answer with evidence.
-
-- **Request**: `POST http://localhost:8000/ask`
-- **Headers**: `Content-Type: application/json`
-- **Body**:
-  ```json
-  {
-    "query": "What is machine learning?"
-  }
-  ```
-- **Response** (`200 OK`):
-  ```json
-  {
-    "route": "SINGLE_STEP",
-    "action": null,
-    "probs": {
-      "NO_RETRIEVAL": 0.0,
-      "SINGLE_STEP": 0.8242,
-      "MULTI_STEP": 0.1758
-    },
-    "hypothetical_answer": "[MOCK_LLM] Direct answer for: What is machine learning?",
-    "confidence": {
-      "mean_lp": -1.8,
-      "min_lp": -3.2,
-      "first_lp": -2.5,
-      "first_ent": 4.5,
-      "n_tok": 25
-    },
-    "final_answer": "[MOCK_LLM] Answer synthesized from retrieved context.",
-    "n_searches": 1,
-    "note": "",
-    "answer_confidence": null,
-    "confident": null,
-    "retrieved": [
-      {
-        "chunk_id": "sample.txt#0",
-        "doc": "sample.txt",
-        "chunk": "Machine learning is a field of artificial intelligence...",
-        "score": 0.863
-      }
-    ],
-    "answer": "[MOCK_LLM] Answer synthesized from retrieved context.",
-    "chunks": [
-      {
-        "id": "sample.txt#0",
-        "text": "Machine learning is a field of artificial intelligence...",
-        "source": "sample.txt",
-        "score": 0.863
-      }
-    ]
-  }
-  ```
-
----
-
-## 8. How to Test APIs Using Postman
-
-1. **GET /health**:
-   - Method: `GET`
-   - URL: `http://localhost:8000/health`
-   - Click **Send**. Status should be `200 OK`.
-
-2. **POST /route**:
-   - Method: `POST`
-   - URL: `http://localhost:8000/route`
-   - Headers: `Content-Type: application/json`
-   - Body tab -> select **raw** -> format **JSON**:
-     ```json
-     {
-       "query": "Who wrote Hamlet?"
-     }
-     ```
-   - Click **Send**.
-
-3. **POST /docs**:
-   - Method: `POST`
-   - URL: `http://localhost:8000/docs`
-   - Body tab -> select **form-data**
-   - Key: `file` -> hover over key and change dropdown from *Text* to **File**.
-   - Value: Select any `.txt` file on your computer.
-   - Click **Send**.
-
-4. **POST /ask**:
-   - Method: `POST`
-   - URL: `http://localhost:8000/ask`
-   - Headers: `Content-Type: application/json`
-   - Body tab -> select **raw** -> format **JSON**:
-     ```json
-     {
-       "query": "Who wrote Hamlet?"
-     }
-     ```
-   - Click **Send**.
-
----
-
-## 9. Automated Testing
-
-Run the automated test suite with Python:
+Run the consolidated backend test suite from the repository root:
 
 ```powershell
-python backend/test_backend.py
+python backend\test_backend.py
 ```
 
-This executes 9 tests verifying:
-- Server health check
-- Valid and empty query handling on `/route`
-- Valid TXT upload, unsupported file rejection, and empty document rejection on `/docs`
-- Valid and empty query handling on `/ask`
-- Verification of `MOCK_LLM=1` mode
-- CORS preflight and origin headers for Vite frontend
-
----
-
-## 10. Known Limitations
-
-1. **Hardware Requirements for Real LLM**:
-   Real generation and confidence feature extraction require `Qwen/Qwen2.5-3B-Instruct` with PyTorch and GPU (CUDA). On CPUs or standard laptops, `MOCK_LLM=1` must be used.
-2. **File Types**:
-   Currently only `.txt` files are supported by `/docs`. PDF parsing is out of scope for this backend module.
-3. **In-Memory Store**:
-   Uploaded document chunks are indexed in-memory using BM25 (`DocStore`). Restarting the server resets the document store.
+Most tests use local fakes for Supabase and Chroma and do not need Supabase
+credentials or a Qwen/GPU environment. One test uses a real in-memory
+ChromaDB collection with a fake embedder. Tests cover the API contract,
+authentication, user isolation, ready-only retrieval, storage-path validation,
+upload cleanup, deletion, and response normalization. A passing local suite
+does not prove connectivity to a real Supabase project, real BGE embeddings,
+or real Qwen inference.

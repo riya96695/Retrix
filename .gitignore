@@ -17,3 +17,6 @@ dist/
 # Misc
 .DS_Store
 *.log
+
+# Local Chroma persistence
+data/chroma/

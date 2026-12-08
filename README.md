@@ -8,12 +8,12 @@ Decide **how much retrieval a question needs before retrieving**: none, one sear
 |---|---|
 | Data (1200 queries, 6437-paragraph corpus), BM25 retriever, outcome-based labels | done |
 | Query router experiments (frozen encoder, LLM confidence features) | done |
-| Saved final router (`models/router.npz`) + `route(query)` (`src/route.py`) | done (router tested on Kaggle) |
-| Document store + routed RAG (`src/rag.py`: chunking, BM25, no / one / iterative search) | written, not yet tested on a GPU |
-| Confidence calibration (conformal), answer / retry / refuse decision, RL router | not done |
-| End-to-end evaluation (answer accuracy vs. number of searches), `src/eval_end2end.py` | script written, needs `--all` runs of B and C |
-| Unseen test set (2Wiki / MuSiQue) | not done |
-| Backend (FastAPI) and frontend | in progress (see `backend/`, `frontend/`) |
+| Saved router (`models/router.npz`) and `route(query)` (`src/route.py`) | implemented; prior GPU evaluation is described below, not re-run for this status |
+| Document store and routed RAG (`src/rag.py`) | implemented in code; current end-to-end GPU behavior not verified |
+| Confidence scoring and answer / retry / refuse routing | implemented in code with saved model artifacts; calibration and live behavior not verified |
+| Backend (FastAPI) and React frontend | implemented; real Supabase and production-service integration not verified |
+| End-to-end evaluation (`src/eval_end2end.py`) | script exists; full evaluation run remains outstanding |
+| Unseen test set (2Wiki / MuSiQue) | not completed |
 
 ## Idea
 
@@ -28,17 +28,18 @@ Decide **how much retrieval a question needs before retrieving**: none, one sear
 ## Built from scratch
 
 BM25 retriever, MLP router (manual backprop), Adam optimiser, class-weighted loss, metrics and cross-validation are written from scratch (numpy).
-Pretrained models are used as **frozen components**: `Qwen/Qwen2.5-3B-Instruct` (LLM) and `BAAI/bge-small-en-v1.5` (encoder).
+The live route/RAG engine in `src/route.py` defaults to `Qwen/Qwen2.5-7B-Instruct` (overridable with `RETRIX_LLM`); `src/llm.py` is a separate helper configured for `Qwen/Qwen2.5-3B-Instruct`. The embedding implementation uses `BAAI/bge-small-en-v1.5`. These model names describe code configuration, not verified inference on this machine.
 The `datasets` library is used only to download SQuAD and HotpotQA.
 
 ## Repository layout
 
 ```
-src/         core: data, retrieval, labels, router experiments, route.py, rag.py
-models/      saved router (router.npz)
-data/        generated CSVs (queries, answers_A/B/C, labels, conf_A) and corpus.jsonl
-backend/     FastAPI service (separate branch)
-frontend/    UI (separate branch)
+src/         core: data, retrieval, routing, RAG, and evaluation code
+models/      saved routing and confidence model artifacts
+data/        generated datasets and evaluation artifacts
+backend/     FastAPI API, Supabase authentication/storage integration, and Chroma adapter
+adaptive-rag-frontend/ React + Vite UI with Supabase Auth and mock/live API modes
+adaptive-rag-database/ Supabase SQL table, RLS, and Storage migrations
 ```
 
 ## Reproduce
@@ -102,8 +103,9 @@ Negative results (kept on purpose): taking 5 instead of 3 paragraphs per round, 
 - Labels depend on the LLM, on BM25 and on the matcher (strict vs relaxed differ for 22 labels; Qwen 1.5B vs 3B labels agree on ~81%).
 - ~31% of queries end up as fallback; `MULTI_STEP` has only 86 outcome-labelled examples.
 - The corpus is small (paragraphs of the sampled queries) and BM25 is keyword-based.
-- No unseen-dataset test and no end-to-end evaluation yet; confidence features are specific to the Qwen2.5-3B model.
+- No unseen-dataset test and no full end-to-end evaluation yet; the repository contains both a 7B route/RAG path and a separate 3B helper, so model-specific confidence claims require validation against the exact runtime path.
 - Some SQuAD questions are ambiguous without their passage.
+- The backend, frontend, SQL migrations, and local mocked backend tests are present, but live Supabase configuration/migrations, real-service integration, and production readiness have not been verified.
 
 ## Team workflow
 

@@ -540,7 +540,7 @@ export default function DashboardPage() {
                 }}
                 onResetAll={async () => {
                   try {
-                    await clearAllUserData({ userId: user?.id });
+                    await clearAllUserData({ userId: user?.id, accessToken });
                     setMessages([]);
                     setQueryLogs([]);
                     setSelectedResult(null);
