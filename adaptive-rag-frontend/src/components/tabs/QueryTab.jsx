@@ -1,6 +1,5 @@
 import {
   AlertCircle,
-  ArrowRight,
   ChevronDown,
   ChevronUp,
   FileText,
@@ -29,22 +28,25 @@ function getRouteBadgeClass(route, action) {
   return 'badge badge-nosearch';
 }
 
+function getRouteLabel(route) {
+  if (route === 'Single') return 'Simple';
+  if (route === 'Multi-step') return 'Complex';
+  return route;
+}
+
 export default function QueryTab({
   documents,
   messages,
   isMockMode,
-  demoScenarios,
   sending,
   chatError,
   notice,
   onDismissNotice,
   onClearChatError,
   onSendQuery,
-  onRunDemoScenario,
   onNewChat,
   latestResult,
   queryLogs,
-  onInspectQuery,
   onPreviewChunk,
   onNavigateTab,
 }) {
@@ -144,31 +146,6 @@ export default function QueryTab({
           </div>
         )}
 
-        {isMockMode && demoScenarios?.length > 0 && (
-          <section className="panel-card" style={{ marginBottom: 12, padding: 14 }}>
-            <div style={{ marginBottom: 10 }}>
-              <strong style={{ fontSize: 13.5 }}>Mentor demo · 5 sample questions</strong>
-              <div style={{ color: 'var(--text-muted)', fontSize: 11.5, marginTop: 3 }}>
-                Simulated answers and metrics for showing the frontend flow. Demo runs are not saved to the database.
-              </div>
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 8 }}>
-              {demoScenarios.map((scenario) => (
-                <button
-                  key={scenario.id}
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => onRunDemoScenario(scenario)}
-                  disabled={sending}
-                  style={{ minHeight: 42, justifyContent: 'flex-start', textAlign: 'left' }}
-                >
-                  {scenario.label}
-                </button>
-              ))}
-            </div>
-          </section>
-        )}
-
         <div className="chat-messages">
           {messages.length === 0 ? (
             <div style={{ margin: 'auto 0', padding: '16px 4px' }}>
@@ -225,25 +202,23 @@ export default function QueryTab({
               return (
                 <div key={msg.id} className="msg-assistant">
                   {isRefusal ? (
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 8,
-                        color: 'var(--red)',
-                        fontSize: 13.5,
-                      }}
-                    >
-                      <AlertCircle size={16} />
-                      <span>
-                        {msg.content ||
-                          (msg.usedDocuments
-                            ? REFUSAL_DOCS_MESSAGE
-                            : REFUSAL_NO_DOCS_MESSAGE)}
-                      </span>
+                    <div className="answer-card answer-card-refusal">
+                      <div className="answer-card-label">Response</div>
+                      <div className="answer-refusal-text">
+                        <AlertCircle size={18} />
+                        <span>
+                          {msg.content ||
+                            (msg.usedDocuments
+                              ? REFUSAL_DOCS_MESSAGE
+                              : REFUSAL_NO_DOCS_MESSAGE)}
+                        </span>
+                      </div>
                     </div>
                   ) : (
-                    <div className="msg-assistant-text">{msg.content}</div>
+                    <section className="answer-card">
+                      <div className="answer-card-label">Answer</div>
+                      <div className="msg-assistant-text">{msg.content}</div>
+                    </section>
                   )}
 
                   {hasSources && !isRefusal && (
@@ -339,7 +314,7 @@ export default function QueryTab({
                   <div className="msg-meta">
                     {conf && <span className={`badge ${conf.cls}`}>{conf.text}</span>}
                     {msg.route && (
-                      <span className="route-label">Route: {msg.route}</span>
+                      <span className="route-label">Route: {getRouteLabel(msg.route)}</span>
                     )}
                     {msg.modelMode === 'mock' && (
                       <span className="route-label">Mock LLM</span>
@@ -351,17 +326,6 @@ export default function QueryTab({
                       <span className="route-label">
                         Response time: {Number(msg.responseTimeSec).toFixed(2)} s
                       </span>
-                    )}
-                    {msg.telemetry && (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => onInspectQuery(msg.telemetry)}
-                        style={{ marginLeft: 'auto', fontSize: 11.5 }}
-                      >
-                        View in Results
-                        <ArrowRight size={12} />
-                      </button>
                     )}
                   </div>
                 </div>
@@ -446,16 +410,6 @@ export default function QueryTab({
               <GitBranch size={15} />
               Router Decision
             </h3>
-            {activeTelemetry && (
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => onInspectQuery(activeTelemetry)}
-              >
-                Full Results
-                <ArrowRight size={12} />
-              </button>
-            )}
           </div>
 
           {!activeTelemetry ? (
@@ -466,7 +420,7 @@ export default function QueryTab({
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <div className="prob-list">
                 <div className="prob-row">
-                  <span>Single-step</span>
+                  <span>Simple</span>
                   <div className="prob-track">
                     <div
                       className="prob-fill cyan"
@@ -478,7 +432,7 @@ export default function QueryTab({
                   <span>{activeTelemetry.probabilities?.single == null ? '—' : `${activeTelemetry.probabilities.single}%`}</span>
                 </div>
                 <div className="prob-row">
-                  <span>Multi-step</span>
+                  <span>Complex</span>
                   <div className="prob-track">
                     <div
                       className="prob-fill coral"
@@ -522,9 +476,9 @@ export default function QueryTab({
                     activeTelemetry.action
                   )}
                 >
-                  {activeTelemetry.action === 'REFUSE'
-                    ? 'REFUSE'
-                    : activeTelemetry.route}
+                {activeTelemetry.action === 'REFUSE'
+                  ? 'REFUSE'
+                  : getRouteLabel(activeTelemetry.route)}
                 </span>
               </div>
             </div>
@@ -542,11 +496,9 @@ export default function QueryTab({
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               {queryLogs.slice(0, 4).map((q) => (
-                <button
+                <div
                   key={q.id}
-                  type="button"
                   className="recent-row"
-                  onClick={() => onInspectQuery(q)}
                 >
                   <span
                     style={{
@@ -559,9 +511,9 @@ export default function QueryTab({
                     {q.query}
                   </span>
                   <span className={getRouteBadgeClass(q.route, q.action)}>
-                    {q.action === 'REFUSE' ? 'REFUSE' : q.route}
+                    {q.action === 'REFUSE' ? 'REFUSE' : getRouteLabel(q.route)}
                   </span>
-                </button>
+                </div>
               ))}
             </div>
           )}

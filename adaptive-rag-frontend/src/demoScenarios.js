@@ -14,7 +14,7 @@ export const MENTOR_DEMO_SCENARIOS = [
   },
   {
     id: 'single',
-    label: '2 · Single search',
+    label: '2 · Simple search',
     query: 'What does the sigmoid function do in logistic regression?',
     answer:
       'The sigmoid function maps a model output to a value between 0 and 1, which can be interpreted as the probability of a class.',
@@ -36,7 +36,7 @@ export const MENTOR_DEMO_SCENARIOS = [
   },
   {
     id: 'multi',
-    label: '3 · Multi search',
+    label: '3 · Complex search',
     query: 'Compare logistic regression with Adaptive RAG routing.',
     answer:
       'Logistic regression estimates class probabilities for a classification task. Adaptive RAG routing chooses how to answer a question: directly, with one document search, or with multiple searches.',

@@ -1,6 +1,5 @@
 import {
   Activity,
-  ArrowRight,
   Clock,
   FileText,
   Gauge,
@@ -15,12 +14,17 @@ function getRouteBadgeClass(route, action) {
   return 'badge badge-nosearch';
 }
 
+function getRouteLabel(route) {
+  if (route === 'Single') return 'Simple';
+  if (route === 'Multi-step') return 'Complex';
+  return route;
+}
+
 export default function OverviewTab({
   documents,
   queryLogs,
   latestResult,
   onNavigateTab,
-  onInspectQuery,
   onPreviewChunk,
 }) {
   const totalQuestions = queryLogs.length;
@@ -84,12 +88,7 @@ export default function OverviewTab({
           </div>
         </button>
 
-        <button
-          type="button"
-          className="kpi-card"
-          onClick={() => onNavigateTab('results')}
-          title="Open Results"
-        >
+        <div className="kpi-card" style={{ cursor: 'default' }}>
           <span className="kpi-icon amber">
             <Clock size={19} />
           </span>
@@ -97,14 +96,9 @@ export default function OverviewTab({
             <div className="kpi-value">{avgTime} s</div>
             <div className="kpi-label">Avg. Response Time</div>
           </div>
-        </button>
+        </div>
 
-        <button
-          type="button"
-          className="kpi-card"
-          onClick={() => onNavigateTab('results')}
-          title="Open Results"
-        >
+        <div className="kpi-card" style={{ cursor: 'default' }}>
           <span className="kpi-icon green">
             <Gauge size={19} />
           </span>
@@ -114,7 +108,7 @@ export default function OverviewTab({
             </div>
             <div className="kpi-label">Avg. Confidence</div>
           </div>
-        </button>
+        </div>
       </div>
 
       <section className="panel-card">
@@ -131,16 +125,6 @@ export default function OverviewTab({
             >
               Ask a Question
             </button>
-            {latest && (
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                onClick={() => onInspectQuery(latest)}
-              >
-                Open Results
-                <ArrowRight size={13} />
-              </button>
-            )}
           </div>
         </div>
 
@@ -190,7 +174,7 @@ export default function OverviewTab({
                   Router Action:
                 </span>
                 <span className={getRouteBadgeClass(latest.route, 'ANSWER')}>
-                  {latest.route}
+                  {getRouteLabel(latest.route)}
                 </span>
               </div>
 
@@ -254,7 +238,7 @@ export default function OverviewTab({
               </div>
               <div className="prob-list">
                 <div className="prob-row">
-                  <span>Single-step</span>
+                  <span>Simple</span>
                   <div className="prob-track">
                     <div
                       className="prob-fill cyan"
@@ -264,7 +248,7 @@ export default function OverviewTab({
                   <span>{latest.probabilities?.single == null ? '—' : `${latest.probabilities.single}%`}</span>
                 </div>
                 <div className="prob-row">
-                  <span>Multi-step</span>
+                  <span>Complex</span>
                   <div className="prob-track">
                     <div
                       className="prob-fill coral"
@@ -351,7 +335,7 @@ export default function OverviewTab({
             Recent Queries
           </h2>
           <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-            Click any query to view in Results
+            Recent questions from this workspace
           </span>
         </div>
 
@@ -362,17 +346,15 @@ export default function OverviewTab({
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {queryLogs.slice(0, 6).map((item) => (
-              <button
+              <div
                 key={item.id}
-                type="button"
                 className="recent-row"
-                onClick={() => onInspectQuery(item)}
               >
                 <span style={{ fontSize: 13.5 }}>{item.query}</span>
                 <span className={getRouteBadgeClass(item.route, item.action)}>
-                  {item.action === 'REFUSE' ? 'REFUSE' : item.route}
+                  {item.action === 'REFUSE' ? 'REFUSE' : getRouteLabel(item.route)}
                 </span>
-              </button>
+              </div>
             ))}
           </div>
         )}

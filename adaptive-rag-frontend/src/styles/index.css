@@ -1002,9 +1002,67 @@ textarea {
 }
 
 .msg-assistant-text {
-  font-size: 14px;
-  line-height: 1.62;
+  font-size: 17px;
+  line-height: 1.7;
+  font-weight: 700;
   white-space: pre-wrap;
+}
+
+.answer-card,
+.answer-hero {
+  border: 1px solid var(--border-strong);
+  border-left: 4px solid var(--accent-solid);
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  padding: 16px 18px;
+}
+
+.answer-card-label {
+  color: var(--accent-solid);
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  margin-bottom: 8px;
+  text-transform: uppercase;
+}
+
+.answer-card-refusal {
+  border-left-color: var(--red);
+}
+
+.answer-card-refusal .answer-card-label {
+  color: var(--red);
+}
+
+.answer-refusal-text {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  color: var(--red);
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.6;
+}
+
+.answer-hero {
+  margin: 0 0 18px;
+  padding: 22px 24px;
+}
+
+.answer-hero-text {
+  color: var(--text-primary);
+  font-size: clamp(18px, 1.5vw, 22px);
+  font-weight: 750;
+  line-height: 1.65;
+  white-space: pre-wrap;
+}
+
+.answer-hero-refusal {
+  border-left-color: var(--red);
+}
+
+.answer-hero-refusal .answer-card-label {
+  color: var(--red);
 }
 
 .msg-meta {
@@ -1024,10 +1082,12 @@ textarea {
   display: flex;
   align-items: flex-end;
   gap: 10px;
-  padding: 8px 10px 8px 14px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-md);
-  background-color: var(--bg-input);
+  min-height: 76px;
+  padding: 12px 14px 12px 18px;
+  border: 1.5px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background-color: var(--bg-card-hover);
+  box-shadow: 0 8px 24px rgba(5, 3, 15, 0.16);
 }
 
 .composer-textarea {
@@ -1035,11 +1095,13 @@ textarea {
   border: none;
   background: transparent;
   color: var(--text-primary);
-  font-size: 14px;
+  font-size: 16px;
+  line-height: 1.55;
   resize: none;
   outline: none;
-  max-height: 130px;
-  padding: 4px 0;
+  max-height: 170px;
+  min-height: 36px;
+  padding: 6px 0;
 }
 
 .prompt-grid {
