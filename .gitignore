@@ -20,3 +20,4 @@ dist/
 
 # Local Chroma persistence
 data/chroma/
+.idea/
