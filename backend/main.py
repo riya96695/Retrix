@@ -110,16 +110,35 @@ class MockLLM:
                     "what", "when", "where", "which", "who", "whom", "whose", "why", "how",
                     "is", "was", "are", "were", "be", "been", "being", "have", "has", "had",
                     "do", "does", "did", "the", "a", "an", "and", "or", "in", "on", "at",
-                    "to", "for", "with", "by", "about", "that", "this", "it", "its"
+                    "to", "for", "with", "by", "about", "that", "this", "it", "its", "as",
+                    "an", "of", "your", "my", "me", "please", "explain", "describe", "tell"
                 }
-                q_words = [w for w in re.findall(r"\b[a-zA-Z0-9]+\b", q_text.lower()) if w not in stop]
-
-                best_sent = ""
-                best_score = -1.0
+                q_words = set(
+                    w for w in re.findall(r"\b[a-zA-Z0-9]+\b", q_text.lower())
+                    if w not in stop and len(w) > 1
+                )
+                q_normalized = " ".join(re.findall(r"\b[a-zA-Z0-9]+\b", q_text.lower()))
+                ranked_sentences = []
                 q_lower = q_text.lower()
-                for sent in sentences:
+                for position, raw_sent in enumerate(sentences):
+                    sent = re.sub(r"^[\s>*•\-]+", "", raw_sent).strip()
+                    sent = re.sub(
+                        r"^(?:(?:q(?:uestion)?|a(?:nswer)?)\s*\d*[.)]?|\d+[.)]|reference points?|coverage note)\s*:?\s*",
+                        "",
+                        sent,
+                        flags=re.IGNORECASE,
+                    ).strip()
+                    # A mock extractor must not return the question itself as its answer.
+                    if not sent or sent.rstrip().endswith("?"):
+                        continue
+                    sent_normalized = " ".join(re.findall(r"\b[a-zA-Z0-9]+\b", sent.lower()))
+                    if sent_normalized == q_normalized:
+                        continue
                     s_words = set(re.findall(r"\b[a-zA-Z0-9]+\b", sent.lower()))
-                    score = float(sum(1 for w in q_words if w in s_words))
+                    overlap = len(q_words & s_words)
+                    if q_words and overlap == 0:
+                        continue
+                    score = float(overlap)
                     # Bonus for numbers/dates if question asks when/year/date
                     if any(k in q_lower for k in ["when", "year", "date", "age", "time"]):
                         if re.search(r"\b\d{4}\b|\b\d+\b", sent):
@@ -128,17 +147,15 @@ class MockLLM:
                     if any(k in q_lower for k in ["who", "author", "designer", "creator", "person"]):
                         if re.search(r"\b[A-Z][a-z]+ [A-Z][a-z]+\b", sent):
                             score += 1.5
+                    # Prefer statements containing more of the query's key terms,
+                    # then keep the original document order for ties.
+                    ranked_sentences.append((score, overlap, -position, sent))
 
-                    if score > best_score:
-                        best_score = score
-                        best_sent = sent
+                if ranked_sentences:
+                    ranked_sentences.sort(reverse=True)
+                    extracted = ranked_sentences[0][3]
 
-                if best_sent and best_score > 0:
-                    extracted = best_sent
-                elif sentences:
-                    extracted = sentences[0]
-
-        ans = extracted or "Answer synthesized from retrieved context."
+        ans = extracted or "Not mentioned in the provided documents."
         if "reply exactly 'ANSWER:" in prompt:
             return f"ANSWER: [MOCK_LLM] {ans}"
         return f"[MOCK_LLM] {ans}"

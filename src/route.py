@@ -47,7 +47,38 @@ class QwenLLM:
         self.torch, self.gen_kwargs = torch, GEN
         self.tok = AutoTokenizer.from_pretrained(LLM_NAME)
         self.model = AutoModelForCausalLM.from_pretrained(LLM_NAME, torch_dtype=DTYPE, device_map="auto").eval()
-        self.device = self.model.device
+        # `model.device` can be `meta` when Accelerate has offloaded some
+        # parameters to disk. Generation inputs must start on the embedding
+        # module's execution device instead.
+        embedding = self.model.get_input_embeddings()
+        self.device = embedding.weight.device
+        if self.device.type == "meta":
+            hook = getattr(embedding, "_hf_hook", None)
+            execution_device = getattr(hook, "execution_device", None)
+
+            if execution_device is None or str(execution_device) == "meta":
+                embedding_name = next(
+                    (name for name, module in self.model.named_modules() if module is embedding),
+                    "",
+                )
+                device_map = getattr(self.model, "hf_device_map", {})
+                matching = [
+                    (name, device)
+                    for name, device in device_map.items()
+                    if name == "" or embedding_name == name or embedding_name.startswith(name + ".")
+                ]
+                matching.sort(key=lambda item: len(item[0]), reverse=True)
+                execution_device = next(
+                    (device for _, device in matching if str(device) not in ("disk", "meta")),
+                    None,
+                )
+
+            if execution_device is None:
+                execution_device = "cuda:0" if torch.cuda.is_available() else "cpu"
+            elif isinstance(execution_device, int):
+                execution_device = f"cuda:{execution_device}"
+
+            self.device = torch.device(execution_device)
         eos = self.model.generation_config.eos_token_id
         self.eos_ids = set(eos if isinstance(eos, (list, tuple)) else [eos]) | {self.tok.eos_token_id}
         self.eos_ids.discard(None)
