@@ -151,9 +151,21 @@ def _gen_long(llm, prompt, n=80):
 class RagSystem:
     def __init__(self, retrix, store=None):
         self.retrix, self.store = retrix, store or DocStore()
+        llm = getattr(retrix, "llm", None)
+        # LiveConfidence needs the tokenizer, model, generation settings, and
+        # EOS IDs exposed by QwenLLM. Lightweight adapters such as backend.MockLLM
+        # implement answer_with_confidence()/generate() but do not provide those
+        # token-level objects, so leave Step 2 confidence disabled for them and
+        # let the normal retrieval path use llm.generate() instead.
+        supports_token_confidence = all(
+            hasattr(llm, name)
+            for name in ("tok", "model", "device", "gen_kwargs", "eos_ids")
+        )
         try:                                     # Step 2 score; the system still works without it
+            if not supports_token_confidence:
+                raise RuntimeError("LLM adapter does not expose token-level generation state")
             from live_signals import LiveConfidence
-            self.conf = LiveConfidence(retrix.llm)
+            self.conf = LiveConfidence(llm)
         except Exception as e:
             self.conf = None
             print(f"answer_confidence disabled: {e}")
